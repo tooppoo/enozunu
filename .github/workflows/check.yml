@@ -21,15 +21,15 @@ jobs:
     steps:
       # Third-party actions are pinned to commit SHAs (with the version in a
       # comment) for supply-chain integrity; Renovate keeps the pins updated.
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # rust-toolchain.toml pins the channel and components (rustfmt, clippy, llvm-tools-preview).
       - name: Install Rust toolchain
         run: rustup show
 
-      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      - uses: taiki-e/install-action@50414676f9f5d50a65992c6dd2ed02641263226c # v2.82.10
+      - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
           tool: just,cargo-nextest,cargo-llvm-cov
 
@@ -46,7 +46,7 @@ jobs:
       # --fail-under-* thresholds, so a failed upload must not fail CI here.
       # use_oidc drives tokenless upload via the id-token granted above.
       - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@fb8b3582c8e4def4969c97caa2f19720cb33a72f # v7.0.0
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
           use_oidc: true
           files: cov.json
@@ -60,17 +60,17 @@ jobs:
   check-windows:
     runs-on: windows-2025
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust toolchain
         run: rustup show
 
-      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: cargo check
         run: cargo check --locked --all-targets --target x86_64-pc-windows-msvc
 
   installer-smoke-test:
-    uses: tooppoo/github-release-workflows/.github/workflows/wf-installer-smoke-test.yml@main
+    uses: tooppoo/github-release-workflows/.github/workflows/wf-installer-smoke-test.yml@2626c49e07458c5f2c9a7e9c8e5d1f4bda38c29a # main
     with:
       config_path: .github/workflows/artifacts.manifest.json

@@ -1,0 +1,10 @@
+[tools]
+rust = { version = "1.96.1", profile = "minimal", components = ["rustfmt", "clippy", "llvm-tools-preview"] }
+gh = "2.98.0"
+just = "1.54.0"
+cargo-nextest = "0.9.138"
+"github:taiki-e/cargo-llvm-cov" = "0.8.7"
+"cargo:toml-cli" = "0.2.3"
+"github:tooppoo/git-kura" = { version = "0.2.1", matching = "git-kura_v" }
+"github:tooppoo/rellog" = "0.1.4"
+"github:tooppoo/reportage" = "0.0.9"

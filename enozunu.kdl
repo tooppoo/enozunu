@@ -1,73 +1,131 @@
-// Enozunu manifest.
+// Copy to a project's enozunu.kdl and commit the resolved enozunu.lock.json.
+// Claude and Codex share the default selection. Keep providers and consumers
+// aligned when adapting it to a project.
+// pstack principles are included for host-level evaluation; successful
+// materialization does not establish autonomous invocation or adherence.
+// Coupled pstack workflows require the upstream plugin or a dependency-complete setup.
 enozunu config-version=1 {
   provider {
     skills {
-      skill "subagent-review-loop" {
+      skill "cli-design" {
         git {
           url "https://github.com/tooppoo/catalog-agent-tools"
           branch "main"
-          path "common/skills/subagent-review-loop"
+          path "common/skills/cli-design"
         }
       }
 
-      skill "documentation-writing" {
+      skill "cli-feedback" {
         git {
           url "https://github.com/tooppoo/catalog-agent-tools"
           branch "main"
-          path "common/skills/documentation-writing"
+          path "common/skills/cli-feedback"
         }
       }
 
-      skill "code-comment" {
+      skill "property-based-testing" {
         git {
           url "https://github.com/tooppoo/catalog-agent-tools"
           branch "main"
-          path "common/skills/code-comment"
-        }
-      }
-
-      skill "cli-output-design" {
-        git {
-          url "https://github.com/tooppoo/catalog-agent-tools"
-          branch "main"
-          path "common/skills/cli-output-design"
+          path "common/skills/property-based-testing"
         }
       }
 
       skill "reportage" {
         git {
-          url "https://github.com/tooppoo/reportage"
-          tag "0.0.7"
-          path "ai/skills/reportage"
-        }
-      }
-
-      skill "review-sized-implementation" {
-        git {
           url "https://github.com/tooppoo/catalog-agent-tools"
           branch "main"
-          path "common/skills/review-sized-implementation"
+          path "common/skills/reportage"
         }
       }
 
-      skill "github-cli" {
+      skill "git-kura" {
         git {
-          url "https://github.com/cli/cli"
-          tag "v2.98.0"
-          path "skills/gh"
+          url "https://github.com/tooppoo/git-kura"
+          branch "main"
+          path "tools/skills/claude"
         }
       }
-      // skill "japanese-note" {
-      //   gist {
-      //     id "fd287c3133457c4fd8f5601d34aa817d"
-      //     revision "209db7d6d19bc4727139844c0e8d786542e9ff68"
-      //   }
-      // }
+
+      skill "grilling" {
+        git {
+          url "https://github.com/mattpocock/skills"
+          branch "main"
+          path "skills/productivity/grilling"
+        }
+      }
+
+      skill "principle-laziness-protocol" {
+        git {
+          url "https://github.com/cursor/plugins"
+          branch "main"
+          path "pstack/skills/principle-laziness-protocol"
+        }
+      }
+
+      skill "principle-subtract-before-you-add" {
+        git {
+          url "https://github.com/cursor/plugins"
+          branch "main"
+          path "pstack/skills/principle-subtract-before-you-add"
+        }
+      }
+
+      skill "principle-encode-lessons-in-structure" {
+        git {
+          url "https://github.com/cursor/plugins"
+          branch "main"
+          path "pstack/skills/principle-encode-lessons-in-structure"
+        }
+      }
+
+      skill "principle-test-behavior-not-implementation" {
+        git {
+          url "https://github.com/cursor/plugins"
+          branch "main"
+          path "pstack/skills/principle-test-behavior-not-implementation"
+        }
+      }
+
+      skill "principle-sequence-verifiable-units" {
+        git {
+          url "https://github.com/cursor/plugins"
+          branch "main"
+          path "pstack/skills/principle-sequence-verifiable-units"
+        }
+      }
+
+      skill "principle-prove-it-works" {
+        git {
+          url "https://github.com/cursor/plugins"
+          branch "main"
+          path "pstack/skills/principle-prove-it-works"
+        }
+      }
+
+      skill "principle-model-the-domain" {
+        git {
+          url "https://github.com/cursor/plugins"
+          branch "main"
+          path "pstack/skills/principle-model-the-domain"
+        }
+      }
+
+      skill "principle-type-system-discipline" {
+        git {
+          url "https://github.com/cursor/plugins"
+          branch "main"
+          path "pstack/skills/principle-type-system-discipline"
+        }
+      }
     }
 
+    // Root instructions are enabled for the consumers below. This transfers
+    // ownership of their root instruction files to enozunu.
+    // Merge existing project-specific instructions into a base first.
     instructions {
       claude {
-         git {
+        git {
           url "https://github.com/tooppoo/catalog-agent-tools"
           branch "main"
           path "instructions/base.md"
@@ -77,42 +135,66 @@ enozunu config-version=1 {
         use-same-instruction "claude"
       }
     }
-
-    // agents {
-    //   agent "example-agent" {
-    //     git {
-    //       url "https://github.com/your-org/your-agents-repo"
-    //       branch "main"
-    //       path "path/to/agents/example-agent.md"
-    //     }
-    //   }
-    // }
   }
 
-  // `consumer` selects what to materialize for each target AI.
+  // Default selection: adapt to the project. If managing root instructions
+  // separately, remove provider.instructions and the when rules.
   consumer {
     claude {
-      use-skills "documentation-writing" {
-        when "updating documentation"
-        when "writing or modifying code comments"
+      use-skills "grilling" {
+        when "requirements or consequential design decisions need clarification or stress-testing"
       }
-      use-skills "subagent-review-loop" {
-        when "After completing file edits, before reporting completion, unless the user explicitly instructs otherwise"
+
+      use-skills "git-kura" {
+        when "reviewing or changing files in a git-kura-managed repository"
       }
-      use-skills "code-comment" {
-        when "writing or modifying code comments"
+
+      use-skills "cli-design" {
+        when "designing, modifying, or reviewing CLI interfaces"
       }
-      use-skills "cli-output-design" {
-        when "design or implemnts CLI output"
+
+      use-skills "cli-feedback" {
+        when "encountering noteworthy behavior while using designated CLI tools"
       }
+
+      use-skills "property-based-testing" {
+        when "verifying behavior governed by invariants, general properties, or stateful operation sequences"
+      }
+
       use-skills "reportage" {
-        when "implments e2e test"
+        when "designing, implementing, reviewing, or diagnosing reportage scenarios and evidence"
       }
-      use-skills "review-sized-implementation" {
-        when "during implementation work"
+
+      use-skills "principle-laziness-protocol" {
+        when "designing, implementing, or refactoring software"
       }
-      use-skills "github-cli" {
-        when "access to github remote to push, pull, create PR, create Issue and other"
+
+      use-skills "principle-subtract-before-you-add" {
+        when "extending or restructuring existing software"
+      }
+
+      use-skills "principle-encode-lessons-in-structure" {
+        when "enforcing a constraint or addressing a recurring mistake"
+      }
+
+      use-skills "principle-test-behavior-not-implementation" {
+        when "writing, modifying, or reviewing tests"
+      }
+
+      use-skills "principle-sequence-verifiable-units" {
+        when "planning or performing multi-step changes"
+      }
+
+      use-skills "principle-prove-it-works" {
+        when "about to report task completion"
+      }
+
+      use-skills "principle-model-the-domain" {
+        when "designing domain models or stateful logic"
+      }
+
+      use-skills "principle-type-system-discipline" {
+        when "designing or modifying statically typed code"
       }
     }
     codex {

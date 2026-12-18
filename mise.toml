@@ -1,0 +1,8 @@
+[tools]
+"github:tooppoo/reportage" = "0.0.9"
+"github:tooppoo/git-kura" = "0.2.1"
+"github:tooppoo/rellog" = "0.1.4"
+gh = "2.107.0"
+just = "1.59.0"
+rust = "1.100.1"
+cargo-binstall = "1.30.0"

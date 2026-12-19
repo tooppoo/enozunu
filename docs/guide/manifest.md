@@ -635,7 +635,7 @@ A `local.path` always resolves from the directory of the manifest that declares 
 
 The lock file next to the root manifest is the only lock for the whole chain; a lock file next to an inherited manifest is never read. A mutable `extends.git` selector (`branch` or `tag`) is locked exactly like a Skill source: a normal run uses or adds its entry, `enozunu summon --update` re-resolves it and prunes entries the chain no longer uses, and `enozunu summon --frozen` fails when it is not locked. A selector shared by a manifest source and an artifact source resolves once and records one entry. Exact revisions, Gists, and local manifests create no entry. See [the lock file guide](generated-output.md#the-lock-file).
 
-`enozunu validate` resolves the chain too, reading — but never writing — the lock file. Manifest editing commands (`add-skill`, `use-skill`) refuse a manifest that declares `extends`; see [the manifest editing guide](manifest-editing.md).
+`enozunu validate` resolves the chain too, reading — but never writing — the lock file. Manifest editing commands (`add-skill`, `use-skill`) resolve the chain the same way and edit only the root manifest; see [the manifest editing guide](manifest-editing.md#manifests-that-use-extends).
 
 The inheritance boundaries are recorded in [the manifest inheritance ADR](../design/adr/20261219T060100Z_manifest-inheritance-with-extends.md).
 

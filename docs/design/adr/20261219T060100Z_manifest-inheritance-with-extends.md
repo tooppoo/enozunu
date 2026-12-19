@@ -49,7 +49,7 @@ Only the lock file next to the root manifest is read and written. Mutable `exten
 2. **`use-same-*` is layer-local.** `use-same-skills`, `use-same-agents`, and `use-same-instruction` resolve inside the declaring manifest, as part of layer parsing. Resolving them against the composed chain would make a base manifest's meaning depend on what its descendants declare.
 3. **Skill overrides compose additively.** Overrides for one target and Skill combine across layers; an override on a key an inherited manifest already overrides is an error, and an override must target a Skill selected in the same manifest or a base.
 4. **`validate` resolves the chain.** It reads but never writes the lock, so validation of an inheriting manifest checks the same effective manifest `summon` would use. A manifest without `extends` never reaches the resolver.
-5. **Editing commands refuse `extends`.** `add-skill` and `use-skill` decide no-ops and conflicts from the effective manifest, which would require resolving the chain; until that is designed they fail with a diagnostic instead of guessing from the root layer alone.
+5. **Editing commands resolve the chain and edit only the root.** `add-skill` and `use-skill` decide no-ops and conflicts from the effective manifest, so they resolve the chain as `validate` does (reading the lock, never writing it) and re-validate the edited root in its place in the chain. Something already inherited is a no-op; a different source for an inherited Skill name, or a `--when` on a selection a base owns, fails and names that manifest, since either would override or repeat an inherited declaration. Refusing inheriting manifests was rejected in review: commands must be able to add to a manifest that uses `extends`.
 6. **Provenance gains the chain only when used.** `manifest_chain` (deepest base to root) and per-entry `declared_in` are written only for runs that use `extends`, in the same typed shapes as `source` objects, so a standalone manifest's record is unchanged.
 
 ### Safety and compatibility
@@ -86,7 +86,7 @@ Rejected because two lock files could disagree about one selector; the root lock
 ### Negative Consequences
 
 - A derived manifest cannot adjust an inherited declaration; it must ask the base to change, or stop inheriting.
-- Editing commands are unavailable for inheriting manifests.
+- Editing commands cannot change anything an inherited manifest declares or selects; those changes belong in that manifest.
 - `--frozen` reports one missing nested `extends.git` entry per run, because later manifests are unknown until earlier ones are read.
 
 ### Neutral Consequences

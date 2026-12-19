@@ -1045,3 +1045,45 @@ enozunu config-version=1 {
 
     assert!(ws.exists("project/enozunu.lock.json"));
 }
+
+#[test]
+fn editing_commands_resolve_a_git_chain_once_and_never_write_the_lock() {
+    let ws = Workspace::new();
+    let url = ws.config_repo("# Base\n");
+    ws.skill("project/skills/docs");
+    // Multi-line blocks: appending into a one-line target block is a separate, pre-existing limitation of the editing commands.
+    let manifest = ws.write(
+        "project/enozunu.kdl",
+        &extends_git_manifest(&url, r#"branch "main""#).replace(
+            r#"consumer { claude { use-skills "review" { when "reviewing" } } }"#,
+            "consumer {\n    claude {\n      use-skills \"review\" { when \"reviewing\" }\n    }\n  }",
+        ),
+    );
+    let resolver = ws.counting();
+
+    let added = enozunu::add_skill::run_add_skill(
+        &manifest,
+        "docs",
+        "project/skills/docs",
+        &ws.dir,
+        &resolver,
+    );
+
+    assert!(added.is_ok(), "{added:?}");
+    // Loading the chain and re-validating the candidate share one session.
+    assert_eq!(resolver.requests.borrow().len(), 1);
+    assert!(!ws.exists("project/enozunu.lock.json"));
+
+    // The inherited Skill is already selected by the root itself; the new one is appended.
+    let resolver = ws.counting();
+    assert_eq!(
+        enozunu::use_skill::run_use_skill(&manifest, "claude", "review", &[], &resolver).unwrap(),
+        enozunu::use_skill::UseSkillOutcome::AlreadySelected
+    );
+    enozunu::use_skill::run_use_skill(&manifest, "claude", "docs", &[], &resolver).unwrap();
+    assert!(!ws.exists("project/enozunu.lock.json"));
+
+    ws.summon_with(&ws.counting(), LockMode::Locked).unwrap();
+    assert!(ws.exists("project/.claude/skills/review/SKILL.md"));
+    assert!(ws.exists("project/.claude/skills/docs/SKILL.md"));
+}

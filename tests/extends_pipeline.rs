@@ -1046,6 +1046,232 @@ enozunu config-version=1 {
     assert!(ws.exists("project/enozunu.lock.json"));
 }
 
+// ─── extends.gist and manifest provenance ───────────────────────────────────
+
+const GIST_ID: &str = "2decf6c462d9b4418f2";
+const GIST_REVISION: &str = "468aac8caed5f0c3b859b8286968e2c78e2b8760";
+
+/// A Gist transport that serves one pinned revision from a directory and refuses anything else.
+struct FakeGist {
+    content_root: PathBuf,
+}
+
+impl GitResolver for FakeGist {
+    fn resolve(&self, request: &GitResolutionRequest) -> Result<ResolvedSource, GitError> {
+        assert_eq!(
+            request.url,
+            format!("https://gist.github.com/{GIST_ID}.git")
+        );
+        assert_eq!(
+            request.selector,
+            enozunu::git::GitSelector::Revision(
+                enozunu::git::CommitSha::parse(GIST_REVISION).unwrap()
+            )
+        );
+        Ok(ResolvedSource {
+            commit: GIST_REVISION.to_owned(),
+            content_root: self.content_root.clone(),
+        })
+    }
+}
+
+fn extends_gist_root(ws: &Workspace) {
+    ws.write(
+        "project/enozunu.kdl",
+        &format!(
+            r#"
+enozunu config-version=1 {{
+  extends {{
+    gist {{
+      id "{GIST_ID}"
+      revision "{GIST_REVISION}"
+      file "enozunu.kdl"
+    }}
+  }}
+  consumer {{ claude {{ use-skills "review" }} }}
+}}
+"#
+        ),
+    );
+}
+
+#[test]
+fn a_pinned_gist_manifest_is_inherited_and_recorded_in_the_provenance_chain() {
+    let ws = Workspace::new();
+    ws.skill("gist/skills/review");
+    ws.write(
+        "gist/enozunu.kdl",
+        r#"enozunu config-version=1 { provider { skills { skill "review" { local { path "skills/review" } } } } }"#,
+    );
+    extends_gist_root(&ws);
+    let resolver = FakeGist {
+        content_root: ws.dir.join("gist"),
+    };
+
+    ws.summon_with(&resolver, LockMode::Locked).unwrap();
+
+    assert!(ws.exists("project/.claude/skills/review/SKILL.md"));
+    // A pinned Gist is immutable, so it never enters the lock.
+    assert!(ws.lock()["entries"].as_array().unwrap().is_empty());
+
+    let provenance: serde_json::Value =
+        serde_json::from_str(&ws.read("project/.enozunu/provenance.json")).unwrap();
+    let chain = provenance["manifest_chain"].as_array().unwrap();
+    assert_eq!(chain.len(), 2);
+    // Deepest base first, root manifest last.
+    assert_eq!(chain[0]["type"], "gist");
+    assert_eq!(chain[0]["id"], GIST_ID);
+    assert_eq!(chain[0]["revision"], GIST_REVISION);
+    assert_eq!(chain[0]["file"], "enozunu.kdl");
+    assert_eq!(chain[1]["type"], "local");
+    assert_eq!(
+        chain[1]["resolved_path"],
+        ws.dir.join("project/enozunu.kdl").display().to_string()
+    );
+    // A local source declared inside the Gist manifest is traceable to both the remote manifest and the resolved local path.
+    let entry = &provenance["entries"][0];
+    assert_eq!(entry["declared_in"], chain[0]);
+    assert_eq!(entry["source"]["type"], "local");
+    assert_eq!(entry["source"]["path"], "skills/review");
+    assert_eq!(
+        entry["source"]["resolved_path"],
+        ws.dir.join("gist/skills/review").display().to_string()
+    );
+}
+
+#[test]
+fn a_gist_manifest_that_is_a_directory_is_rejected() {
+    let ws = Workspace::new();
+    fs::create_dir_all(ws.dir.join("gist/enozunu.kdl")).unwrap();
+    extends_gist_root(&ws);
+
+    let diag = only(
+        ws.summon_with(
+            &FakeGist {
+                content_root: ws.dir.join("gist"),
+            },
+            LockMode::Locked,
+        )
+        .unwrap_err(),
+    );
+
+    assert_eq!(diag.code, DiagnosticCode::ArtifactShape);
+    assert!(
+        diag.message
+            .contains("`extends` manifest `enozunu.kdl` in gist"),
+        "{}",
+        diag.message
+    );
+}
+
+#[test]
+fn a_gist_extends_block_takes_the_file_shaped_contract() {
+    let ws = Workspace::new();
+    ws.write(
+        "project/enozunu.kdl",
+        &format!(
+            r#"enozunu config-version=1 {{ extends {{ gist {{ id "{GIST_ID}"; revision "{GIST_REVISION}" }} }} }}"#
+        ),
+    );
+
+    let diag = only(ws.validate().unwrap_err());
+
+    assert_eq!(
+        diag.message,
+        "`gist` block of `extends` is missing required field `file`"
+    );
+}
+
+#[test]
+fn a_standalone_manifest_records_no_manifest_chain() {
+    let ws = Workspace::new();
+    ws.skill("project/skills/a");
+    ws.write(
+        "project/enozunu.kdl",
+        r#"
+enozunu config-version=1 {
+  provider { skills { skill "a" { local { path "skills/a" } } } }
+  consumer { claude { use-skills "a" } }
+}
+"#,
+    );
+
+    ws.summon().unwrap();
+
+    let provenance: serde_json::Value =
+        serde_json::from_str(&ws.read("project/.enozunu/provenance.json")).unwrap();
+    assert!(provenance.get("manifest_chain").is_none());
+    assert!(provenance["entries"][0].get("declared_in").is_none());
+}
+
+#[test]
+fn provenance_names_the_manifest_that_declared_each_source() {
+    let ws = Workspace::new();
+    write_shared_base(&ws);
+    ws.skill("project/skills/local");
+    ws.write(
+        "project/enozunu.kdl",
+        r#"
+enozunu config-version=1 {
+  extends { local { path "../shared/enozunu.kdl" } }
+  provider { skills { skill "local" { local { path "skills/local" } } } }
+  consumer { claude { use-skills "review" "local" } }
+}
+"#,
+    );
+
+    ws.summon().unwrap();
+
+    let provenance: serde_json::Value =
+        serde_json::from_str(&ws.read("project/.enozunu/provenance.json")).unwrap();
+    let declared_in = |name: &str| {
+        provenance["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["source_name"] == name)
+            .unwrap()["declared_in"]["resolved_path"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let shared = ws.dir.join("shared/enozunu.kdl").display().to_string();
+    let project = ws.dir.join("project/enozunu.kdl").display().to_string();
+    assert_eq!(declared_in("review"), shared);
+    assert_eq!(declared_in("claude"), shared);
+    assert_eq!(declared_in("local"), project);
+    // The inherited local manifest records its declared path next to the canonical one.
+    assert_eq!(
+        provenance["manifest_chain"][0]["path"],
+        "../shared/enozunu.kdl"
+    );
+}
+
+#[test]
+fn a_manifest_source_transport_failure_is_reported_as_the_extends_source() {
+    let ws = Workspace::new();
+    ws.write(
+        "project/enozunu.kdl",
+        &extends_git_manifest(
+            &format!("file://{}", ws.dir.join("missing-repo").display()),
+            r#"branch "main""#,
+        ),
+    );
+
+    let diag = only(
+        ws.summon_with(&ws.counting(), LockMode::Locked)
+            .unwrap_err(),
+    );
+
+    assert_eq!(diag.code, DiagnosticCode::GitResolution);
+    assert!(
+        diag.message
+            .contains("enozunu.kdl`: failed to resolve the `extends` manifest: "),
+        "{}",
+        diag.message
+    );
+}
+
 #[test]
 fn editing_commands_resolve_a_git_chain_once_and_never_write_the_lock() {
     let ws = Workspace::new();

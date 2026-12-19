@@ -7,6 +7,19 @@ They edit only the root manifest they are given: `use-same-*` references and the
 The decision whether anything needs to change uses the effective value, including `use-same-*` expansion.
 The changed manifest is re-validated with the ordinary rules and replaces the file atomically, so every error, no-op, and declined-confirmation path leaves the manifest untouched.
 
+### Manifests That Use `extends`
+
+For a manifest that declares [`extends`](manifest.md#inheriting-manifests-with-extends), the effective value includes everything the chain contributes.
+Both commands resolve the chain the way `enozunu validate` does, reading the lock file but never writing it, and still edit only the root manifest: an inherited manifest is never changed.
+The changed root manifest is re-validated in its place in the chain.
+
+- `add-skill` is a no-op when a manifest in the chain already declares the Skill with the same source.
+  An inherited `local` path resolves from the manifest that declares it, so sources are compared by location, not spelling.
+  A different source fails and names the declaring manifest: composition is additive, so an inherited declaration cannot be replaced.
+- `use-skill` can select a Skill that an inherited manifest declares, and creates the root manifest's `consumer` block when the chain's consumer lives in a base.
+  It is a no-op when an inherited manifest already selects the Skill for the target.
+  `--when` cannot add rules to a selection an inherited manifest owns, because that would repeat the selection across manifests; the command fails and names that manifest. Add the rule in the manifest that selects the Skill.
+
 Both commands accept `--manifest` and `--project-root` with the same defaults as every other command.
 For the declaration formats these commands write, see [the manifest format guide](manifest.md).
 

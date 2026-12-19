@@ -282,8 +282,9 @@ pub fn parse(text: &str) -> Result<Manifest, Vec<Diagnostic>> {
 /// A manifest without `extends` is validated completely, with exactly the diagnostics a standalone manifest has always produced. A manifest with `extends` is returned as its root layer once every layer-local rule passes; the rest of the chain is resolved and composed by the caller.
 pub fn parse_root(text: &str) -> Result<RootManifest, Vec<Diagnostic>> {
     let mut diags = Vec::new();
-    let layer = parse_layer_collecting(text, LayerId::ROOT, &mut diags)?;
-    if layer.extends.is_some() {
+    let (layer, extends_declared) = parse_layer_collecting(text, LayerId::ROOT, &mut diags)?;
+    // A declared but malformed `extends` still marks the manifest as part of a chain, so it never falls back to the standalone completeness rules (such as requiring `consumer`) that would only add misleading errors.
+    if extends_declared {
         return if diags.is_empty() {
             Ok(RootManifest::Extends(layer))
         } else {
@@ -307,7 +308,7 @@ pub fn parse_root(text: &str) -> Result<RootManifest, Vec<Diagnostic>> {
 /// Only layer-local rules apply here; a fragment without `provider` or `consumer` is accepted.
 pub fn parse_layer(text: &str, id: LayerId) -> Result<ManifestLayer, Vec<Diagnostic>> {
     let mut diags = Vec::new();
-    let layer = parse_layer_collecting(text, id, &mut diags)?;
+    let (layer, _) = parse_layer_collecting(text, id, &mut diags)?;
     if diags.is_empty() {
         Ok(layer)
     } else {
@@ -318,11 +319,12 @@ pub fn parse_layer(text: &str, id: LayerId) -> Result<ManifestLayer, Vec<Diagnos
 /// Parses a layer, appending every layer-local error to `diags`.
 ///
 /// Returns `Err` only when no layer can be built at all (invalid KDL or a wrong root node); otherwise the best-effort layer is returned alongside the collected errors, so a standalone parse can still report reference errors in the same run.
+/// The flag reports whether an `extends` node is present at all, even one that failed to parse.
 fn parse_layer_collecting(
     text: &str,
     id: LayerId,
     diags: &mut Vec<Diagnostic>,
-) -> Result<ManifestLayer, Vec<Diagnostic>> {
+) -> Result<(ManifestLayer, bool), Vec<Diagnostic>> {
     let doc: KdlDocument = text.parse().map_err(|e: kdl::KdlError| {
         vec![Diagnostic::new(
             DiagnosticCode::ManifestSyntax,
@@ -338,6 +340,8 @@ fn parse_layer_collecting(
     check_config_version(root, diags);
 
     let children = root.children();
+    let extends_declared =
+        children.is_some_and(|c| c.nodes().iter().any(|n| n.name().value() == "extends"));
     let extends = parse_extends(children, diags);
     let provider = children
         .and_then(|c| c.get("provider"))
@@ -384,12 +388,15 @@ fn parse_layer_collecting(
         }
     }
 
-    Ok(ManifestLayer {
-        id,
-        extends,
-        provider: provider.unwrap_or_default(),
-        consumer,
-    })
+    Ok((
+        ManifestLayer {
+            id,
+            extends,
+            provider: provider.unwrap_or_default(),
+            consumer,
+        },
+        extends_declared,
+    ))
 }
 
 /// Parses the root-level `extends` declaration: at most one per manifest, with no argument or property and exactly one `git` / `local` / `gist` block.

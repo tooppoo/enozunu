@@ -24,6 +24,8 @@ enozunu config-version=1 {
 }
 ```
 
+Under the root, a manifest declares `provider`, `consumer`, and at most one `extends` (see [Inheriting Manifests with `extends`](#inheriting-manifests-with-extends)).
+
 ## Provider Block
 
 The `provider` block defines available sources.
@@ -551,6 +553,92 @@ A target's instruction source is exactly one of a source reference block (`git` 
 
 The referencing target keeps its own identity. Its target AI, target path, and provenance stay its own, and only the source reference is reused, so resolution deduplication, the lock file, `enozunu summon --update`, `--frozen`, provenance, and materialization all treat it exactly like a direct declaration. Reuse is not a semantic conversion between target AIs; it makes one source artifact the base document for both.
 
+## Inheriting Manifests with `extends`
+
+A manifest may inherit another Enozunu manifest and add project-specific declarations on top of it. This lets several projects share one set of Skills, agents, instruction sources, and consumer selections without copying them into every `enozunu.kdl`.
+
+```kdl
+enozunu config-version=1 {
+  extends {
+    git {
+      url "https://github.com/example/enozunu-config"
+      tag "v1.2.0"
+      path "enozunu.kdl"
+    }
+  }
+
+  consumer {
+    claude {
+      use-skills "project-specific"
+    }
+  }
+}
+```
+
+`extends` takes no argument or property and contains exactly one source reference block. It accepts the same `git`, `local`, and `gist` contracts as file-shaped provider sources (agents and instructions), parsed and resolved by the same code; there is no manifest-specific field such as `integrity`.
+
+```text
+git   { url + exactly one of (branch, tag, revision) + path }
+local { path }
+gist  { id + revision + file }
+```
+
+`path` and `file` must name a regular UTF-8 file holding an Enozunu manifest; a directory, a symlink, or a non-UTF-8 file is rejected.
+
+```kdl
+extends {
+  local { path "../shared-enozunu/enozunu.kdl" }
+}
+```
+
+```kdl
+extends {
+  gist {
+    id "2decf6c462d9b4418f2"
+    revision "468aac8caed5f0c3b859b8286968e2c78e2b8760"
+    file "enozunu.kdl"
+  }
+}
+```
+
+### Chains
+
+The inherited manifest may itself declare `extends`, forming a chain. Each manifest extends at most one manifest (there is no multiple inheritance), a cycle is rejected, and a chain may have at most 32 `extends` edges from the root manifest.
+
+Every manifest in the chain needs the root node and a supported `config-version`, and is validated on its own for shape and in-manifest duplicates. An inherited manifest may be a fragment: it can declare only `provider`, only `consumer`, or neither as long as it declares `extends`. The composed effective manifest must declare `consumer` somewhere in the chain.
+
+`use-same-skills`, `use-same-agents`, and `use-same-instruction` resolve inside the manifest that declares them; they cannot reference a target declared only in another manifest of the chain.
+
+### Additive Composition
+
+The chain is composed from the deepest base to the root manifest. Composition only adds:
+
+- Provider declarations from every manifest are combined. A merge key declared twice in the chain is an error, even if both declarations are identical. The merge keys are `provider.skills.<name>`, `provider.agents.<name>`, `provider.instructions.claude`, and `provider.instructions.codex`; the error names both declaring manifests.
+- Each target's `use-skills` and `use-agents` declarations are concatenated in chain order, base first. Every `when` is kept in order and reaches the generated root instructions; nothing is merged or dropped.
+- Selecting the same Skill or agent for the same target in two manifests of the chain is an error, whether or not either selection carries `when`. Inside one manifest, a repeated selection stays valid, per [Selection Node Aggregation](#selection-node-aggregation).
+- Skill frontmatter overrides combine per target and Skill; an override on a key that an inherited manifest already overrides is an error.
+
+There is no override, removal, exclusion, merge strategy, or implicit last-wins: an inherited declaration or selection cannot be replaced or taken away by a manifest that extends it.
+
+References point only toward the base. Each manifest's consumer may reference only providers declared in the same manifest or in the manifests it extends, and a `when` rule needs an instruction source for its target declared in the same manifest or one it extends. A base can therefore never depend on a declaration added by a manifest that extends it; this is checked per manifest, not only on the final composition.
+
+Root instruction generation follows [Root Instructions](#root-instructions) on the effective manifest: one `provider.instructions.<target>` from anywhere in the chain plus the target's effective Skill usages in chain order. An inherited instruction source is materialized only when the effective manifest declares the matching consumer target, and is otherwise neither resolved nor locked.
+
+### Paths in Inherited Manifests
+
+A `local.path` always resolves from the directory of the manifest that declares it — whether in `extends` or in a provider source — not from the root manifest's directory.
+
+- In a manifest read from the filesystem, the local source rules apply unchanged: absolute paths are rejected, `..` is allowed, and symlinked sources are rejected.
+- In a manifest read from a `git` or `gist` source, a `local.path` names content of that same resolved source. It may use `..` only while the canonical result stays inside the source's content root; escaping it, directly or through a symlink, is rejected.
+
+### Locking and Validation
+
+The lock file next to the root manifest is the only lock for the whole chain; a lock file next to an inherited manifest is never read. A mutable `extends.git` selector (`branch` or `tag`) is locked exactly like a Skill source: a normal run uses or adds its entry, `enozunu summon --update` re-resolves it and prunes entries the chain no longer uses, and `enozunu summon --frozen` fails when it is not locked. A selector shared by a manifest source and an artifact source resolves once and records one entry. Exact revisions, Gists, and local manifests create no entry. See [the lock file guide](generated-output.md#the-lock-file).
+
+`enozunu validate` resolves the chain too, reading — but never writing — the lock file. Manifest editing commands (`add-skill`, `use-skill`) resolve the chain the same way and edit only the root manifest; see [the manifest editing guide](manifest-editing.md#manifests-that-use-extends).
+
+The inheritance boundaries are recorded in [the manifest inheritance ADR](../design/adr/20261219T060100Z_manifest-inheritance-with-extends.md).
+
 ## Unsupported
 
 The following are not supported in v0.0.x:
@@ -570,6 +658,11 @@ template syntax or variable expansion in instruction base documents
 arbitrary manifest path references for cross-target reuse
 reusing a whole consumer target as one unit
 identity-based deduplication, override, or deep merge of reused declarations
+multiple direct bases for one manifest (multiple inheritance)
+overriding or removing inherited declarations or selections, or choosing a merge strategy
+manifest-specific source fields such as integrity
+manifest registries, discovery, version ranges, or latest selectors for extends
+lock files of inherited manifests
 ```
 
 Codex support is limited to Skill and custom agent materialization plus root `AGENTS.md` generation. `.codex/config.toml` and Codex rules, MCP, hooks, and plugins are out of scope.
@@ -628,6 +721,16 @@ v0.0.x should reject:
 - `use-same-skills` / `use-same-agents` references to an undeclared `consumer` target
 - `use-same-instruction` references to an undeclared instruction declaration
 - `use-same-instruction` combined with a source reference block, and more than one `use-same-instruction` per target
+- more than one `extends`, an `extends` with an argument or property, and an `extends` without exactly one source reference block
+- `extends` manifests that are missing, directories, symlinks, or not valid UTF-8
+- `extends` cycles and chains of more than 32 edges
+- a provider merge key declared in more than one manifest of a chain
+- a Skill or agent selected for one target in more than one manifest of a chain
+- a manifest whose consumer references a provider or instruction source declared only in a manifest that extends it
+- a Skill override on a key an inherited manifest already overrides
+- an effective manifest without a `consumer` block
+- `local` paths in a Git or Gist manifest that escape that source's content root
+- materialization targets overlapping a manifest of the `extends` chain
 
 v0.0.x should not reject a source merely because its URL or path is not under `.claude/`.
 

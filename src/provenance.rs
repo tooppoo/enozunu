@@ -11,6 +11,7 @@ use std::path::Path;
 use serde::Serialize;
 
 use crate::diagnostics::{Diagnostic, DiagnosticCode};
+use crate::git::GitSelector;
 use crate::skill_override::Operation;
 
 pub const PROVENANCE_REL_PATH: &str = ".enozunu/provenance.json";
@@ -18,6 +19,9 @@ pub const PROVENANCE_REL_PATH: &str = ".enozunu/provenance.json";
 #[derive(Debug, Serialize)]
 pub struct ProvenanceRecord {
     pub version: u32,
+    /// The `extends` chain this run composed, from the deepest base to the root manifest; absent when the root manifest does not use `extends`, keeping a standalone run's record unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub manifest_chain: Option<Vec<ProvenanceSource>>,
     pub entries: Vec<ProvenanceEntry>,
 }
 
@@ -30,6 +34,10 @@ pub struct ProvenanceEntry {
     pub target_path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub overrides: Option<AppliedFrontmatter>,
+    /// The manifest whose provider declaration introduced the source, as one of the `manifest_chain` objects; present only when the run uses `extends`.
+    /// It records where the declaration came from and never replaces `source`, which stays the source's own identity.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub declared_in: Option<ProvenanceSource>,
 }
 
 #[derive(Debug, Serialize)]
@@ -48,6 +56,16 @@ pub enum ProvenanceGitSelector {
     Branch(String),
     Tag(String),
     Revision(String),
+}
+
+impl From<&GitSelector> for ProvenanceGitSelector {
+    fn from(selector: &GitSelector) -> Self {
+        match selector {
+            GitSelector::Branch(branch) => ProvenanceGitSelector::Branch(branch.clone()),
+            GitSelector::Tag(tag) => ProvenanceGitSelector::Tag(tag.clone()),
+            GitSelector::Revision(sha) => ProvenanceGitSelector::Revision(sha.as_str().to_owned()),
+        }
+    }
 }
 
 /// Source-kind-specific provenance fields, tagged so consumers can dispatch on `type` instead of probing for Git-only fields.
@@ -107,6 +125,7 @@ mod tests {
     fn sample_record() -> ProvenanceRecord {
         ProvenanceRecord {
             version: 1,
+            manifest_chain: None,
             entries: vec![
                 ProvenanceEntry {
                     source_name: "demo".to_owned(),
@@ -120,6 +139,7 @@ mod tests {
                     target_ai: "claude".to_owned(),
                     target_path: ".claude/skills/demo".to_owned(),
                     overrides: None,
+                    declared_in: None,
                 },
                 ProvenanceEntry {
                     source_name: "local-demo".to_owned(),
@@ -131,6 +151,7 @@ mod tests {
                     target_ai: "claude".to_owned(),
                     target_path: ".claude/skills/local-demo".to_owned(),
                     overrides: None,
+                    declared_in: None,
                 },
             ],
         }

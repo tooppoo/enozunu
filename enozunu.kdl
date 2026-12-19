@@ -154,7 +154,7 @@ enozunu config-version=1 {
       }
 
       use-skills "cli-feedback" {
-        when "encountering noteworthy behavior while using designated CLI tools"
+        when "encountering useful or problematic behavior while using another Skill, or completing a task in which another Skill was used"
       }
 
       use-skills "property-based-testing" {
@@ -195,6 +195,72 @@ enozunu config-version=1 {
 
       use-skills "principle-type-system-discipline" {
         when "designing or modifying statically typed code"
+      }
+
+      // pstack routes these principles through poteto-mode upstream.
+      // This consumer selects them directly, so remove the native invocation restriction.
+      override-skill "principle-laziness-protocol" {
+        frontmatter "SKILL.md" {
+          remove "disable-model-invocation" {
+            expect #true
+          }
+        }
+      }
+
+      override-skill "principle-subtract-before-you-add" {
+        frontmatter "SKILL.md" {
+          remove "disable-model-invocation" {
+            expect #true
+          }
+        }
+      }
+
+      override-skill "principle-encode-lessons-in-structure" {
+        frontmatter "SKILL.md" {
+          remove "disable-model-invocation" {
+            expect #true
+          }
+        }
+      }
+
+      override-skill "principle-test-behavior-not-implementation" {
+        frontmatter "SKILL.md" {
+          remove "disable-model-invocation" {
+            expect #true
+          }
+        }
+      }
+
+      override-skill "principle-sequence-verifiable-units" {
+        frontmatter "SKILL.md" {
+          remove "disable-model-invocation" {
+            expect #true
+          }
+        }
+      }
+
+      override-skill "principle-prove-it-works" {
+        frontmatter "SKILL.md" {
+          remove "disable-model-invocation" {
+            expect #true
+          }
+        }
+      }
+
+      override-skill "principle-model-the-domain" {
+        frontmatter "SKILL.md" {
+          remove "disable-model-invocation" {
+            expect #true
+          }
+        }
+      }
+
+      override-skill "principle-type-system-discipline" {
+        frontmatter "SKILL.md" {
+          remove "disable-model-invocation" {
+            expect #true
+          }
+        }
       }
     }
     codex {

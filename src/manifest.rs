@@ -3,10 +3,13 @@
 //! This module owns syntax-level and schema-level validation of the human-authored manifest.
 //! It does not resolve Git sources or inspect the filesystem; those checks belong to the resolution and materialization layers.
 
+use std::collections::BTreeMap;
+
 use kdl::{KdlDocument, KdlNode};
 
 use crate::diagnostics::{Diagnostic, DiagnosticCode};
 use crate::git::{CommitSha, GitSelector};
+use crate::skill_override::{self, Operation};
 
 pub const SUPPORTED_CONFIG_VERSION: i128 = 1;
 
@@ -143,6 +146,7 @@ pub struct SkillUsage {
 pub struct TargetConsumer {
     pub use_skills: Vec<SkillUsage>,
     pub use_agents: Vec<String>,
+    pub skill_overrides: BTreeMap<String, Vec<Operation>>,
 }
 
 /// The `consumer` block: which target AIs to materialize for.
@@ -195,6 +199,32 @@ pub fn parse(text: &str) -> Result<Manifest, Vec<Diagnostic>> {
     let consumer = children
         .and_then(|c| c.get("consumer"))
         .map(|n| parse_consumer(n, &mut diags));
+
+    // Historically repeated consumer blocks were ignored after the first.
+    // An override in any such block must not silently disappear.
+    if let Some(children) = children {
+        let consumers: Vec<_> = children
+            .nodes()
+            .iter()
+            .filter(|node| node.name().value() == "consumer")
+            .collect();
+        if consumers.len() > 1
+            && consumers.iter().any(|consumer| {
+                consumer.children().is_some_and(|targets| {
+                    targets.nodes().iter().any(|target| {
+                        target
+                            .children()
+                            .is_some_and(|nodes| nodes.get("override-skill").is_some())
+                    })
+                })
+            })
+        {
+            diags.push(Diagnostic::new(
+                DiagnosticCode::ManifestShape,
+                "multiple consumer blocks with skill overrides",
+            ));
+        }
+    }
 
     if let Some(children) = children {
         for node in children.nodes() {
@@ -1091,6 +1121,7 @@ enum ConsumerItem<T> {
 struct TargetConsumerParsed {
     use_skills: Vec<ConsumerItem<SkillUsage>>,
     use_agents: Vec<ConsumerItem<String>>,
+    skill_overrides: BTreeMap<String, Vec<Operation>>,
 }
 
 /// The parsed-but-unresolved `consumer` block.
@@ -1134,7 +1165,19 @@ fn parse_consumer(node: &KdlNode, diags: &mut Vec<Diagnostic>) -> Consumer {
                     continue;
                 }
             };
-            *parsed.slot(target_ai) = Some(parse_target_consumer(child, target_ai, diags));
+            let consumer = parse_target_consumer(child, target_ai, diags);
+            if let Some(previous) = parsed.get(target_ai)
+                && (!previous.skill_overrides.is_empty() || !consumer.skill_overrides.is_empty())
+            {
+                diags.push(Diagnostic::new(
+                    DiagnosticCode::ManifestShape,
+                    format!(
+                        "consumer.{}: multiple target blocks with skill overrides",
+                        target_ai.as_str()
+                    ),
+                ));
+            }
+            *parsed.slot(target_ai) = Some(consumer);
         }
     }
 
@@ -1149,6 +1192,7 @@ fn parse_target_consumer(
     let target = target_ai.as_str();
     let mut skill_items: Vec<ConsumerItem<SkillUsage>> = Vec::new();
     let mut agent_items: Vec<ConsumerItem<String>> = Vec::new();
+    let mut skill_overrides: BTreeMap<String, Vec<Operation>> = BTreeMap::new();
 
     if let Some(children) = node.children() {
         for child in children.nodes() {
@@ -1181,6 +1225,26 @@ fn parse_target_consumer(
                         skill_items.push(ConsumerItem::UseSame(referenced));
                     }
                 }
+                "override-skill" => match skill_override::parse(child) {
+                    Ok((name, operations)) => {
+                        let declared = skill_overrides.entry(name.clone()).or_default();
+                        for operation in operations {
+                            if declared
+                                .iter()
+                                .any(|previous| previous.key == operation.key)
+                            {
+                                diags.push(Diagnostic::new(DiagnosticCode::ManifestShape,
+                                    format!("consumer.{target}: skill `{name}` SKILL.md {} conflicts with an earlier operation on the same key", operation.describe())));
+                            } else {
+                                declared.push(operation);
+                            }
+                        }
+                    }
+                    Err(reason) => diags.push(Diagnostic::new(
+                        DiagnosticCode::ManifestShape,
+                        format!("consumer.{target} override-skill: {reason}"),
+                    )),
+                },
                 "use-agents" => {
                     agent_items.push(ConsumerItem::Local(string_args(child, "use-agents", diags)));
                 }
@@ -1206,6 +1270,7 @@ fn parse_target_consumer(
     TargetConsumerParsed {
         use_skills: skill_items,
         use_agents: agent_items,
+        skill_overrides,
     }
 }
 
@@ -1293,10 +1358,11 @@ fn resolve_consumer(parsed: &ConsumerParsed, diags: &mut Vec<Diagnostic>) -> Con
     );
 
     let mut resolve = |ai: TargetAi, diags: &mut Vec<Diagnostic>| {
-        parsed.get(ai)?;
+        let target = parsed.get(ai)?;
         Some(TargetConsumer {
             use_skills: skills.effective(ai, parsed, diags),
             use_agents: agents.effective(ai, parsed, diags),
+            skill_overrides: target.skill_overrides.clone(),
         })
     };
 
@@ -1581,6 +1647,17 @@ fn validate_references(manifest: &Manifest, diags: &mut Vec<Diagnostic>) {
                         "`consumer.{target}` `use-skills` references `{name}`, which is not declared under `provider.skills`"
                     ),
                 ));
+            }
+        }
+        for (name, operations) in &consumer.skill_overrides {
+            if !consumer.use_skills.iter().any(|usage| &usage.name == name) {
+                let operations = operations
+                    .iter()
+                    .map(Operation::describe)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                diags.push(Diagnostic::new(DiagnosticCode::ManifestShape,
+                    format!("consumer.{target}: skill `{name}` SKILL.md ({operations}) is not selected by this consumer")));
             }
         }
         for name in &consumer.use_agents {

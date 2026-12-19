@@ -4,6 +4,7 @@
 
 use crate::diagnostics::{Diagnostic, DiagnosticCode};
 use crate::manifest::{Manifest, SourceReference, TargetAi, TargetConsumer};
+use crate::skill_override::Operation;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArtifactKind {
@@ -42,6 +43,7 @@ pub struct PlannedMaterialization {
     pub reference: SourceReference,
     pub target_ai: TargetAi,
     pub target_rel_path: String,
+    pub skill_overrides: Vec<Operation>,
 }
 
 /// The project-relative native path a target AI reads an artifact of `kind` named `name` from.
@@ -131,6 +133,11 @@ fn plan_target(
             reference: decl.reference.clone(),
             target_ai: target,
             target_rel_path: target_rel_path(target, ArtifactKind::Skill, &decl.name),
+            skill_overrides: consumer
+                .skill_overrides
+                .get(&usage.name)
+                .cloned()
+                .unwrap_or_default(),
         });
     }
 
@@ -147,6 +154,7 @@ fn plan_target(
             reference: decl.reference.clone(),
             target_ai: target,
             target_rel_path: target_rel_path(target, ArtifactKind::Agent, &decl.name),
+            skill_overrides: Vec::new(),
         });
     }
 
@@ -159,6 +167,7 @@ fn plan_target(
             reference: reference.clone(),
             target_ai: target,
             target_rel_path: target_rel_path(target, ArtifactKind::Instruction, target.as_str()),
+            skill_overrides: Vec::new(),
         });
     }
 }
@@ -598,6 +607,7 @@ enozunu config-version=1 {
             },
             target_ai: TargetAi::Claude,
             target_rel_path: ".claude/skills/a".to_owned(),
+            skill_overrides: Vec::new(),
         };
 
         let diags = normalize_writes(vec![entry("s/a"), entry("s/other")]).unwrap_err();

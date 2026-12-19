@@ -1525,3 +1525,133 @@ fn a_locked_branch_resolves_through_the_revision_selector() {
         GitSelector::Revision(CommitSha::parse(&locked).unwrap())
     );
 }
+
+#[test]
+fn git_skill_overrides_are_target_scoped_reproducible_and_lock_independent() {
+    let project = setup();
+    let source = project.source_repo.join("skills/demo-skill/SKILL.md");
+    let original =
+        "---\nname: demo-skill\ndisable-model-invocation: true\nmodel: opus\n---\n# body\n";
+    fs::write(&source, original).unwrap();
+    commit_all(&project.source_repo, "frontmatter");
+    write_manifest(&project);
+    materialize(&project).unwrap();
+    let lock_path = project.root.join("enozunu.lock.json");
+    let lock = fs::read(&lock_path).unwrap();
+    let manifest_path = project.root.join("enozunu.kdl");
+    let manifest = fs::read_to_string(&manifest_path).unwrap();
+    let modified = manifest
+        .replace(
+            "use-skills \"demo-skill\"",
+            r#"use-skills "demo-skill" "demo-skill"
+        override-skill "demo-skill" {
+          frontmatter "SKILL.md" {
+            set "disable-model-invocation" #false { expect #true; }
+            remove "model" { expect "opus"; }
+          }
+        }"#,
+        )
+        .replace(
+            "use-agents \"demo-agent\"\n    }",
+            "use-agents \"demo-agent\"\n    }\n    codex { use-same-skills \"claude\"; }",
+        );
+    fs::write(&manifest_path, &modified).unwrap();
+    materialize(&project).unwrap();
+    let claude = project.root.join(".claude/skills/demo-skill");
+    let codex = project.root.join(".agents/skills/demo-skill");
+    let output = fs::read(claude.join("SKILL.md")).unwrap();
+    assert_eq!(
+        output,
+        b"---\nname: demo-skill\ndisable-model-invocation: false\n---\n# body\n"
+    );
+    assert_eq!(
+        fs::read_to_string(codex.join("SKILL.md")).unwrap(),
+        original
+    );
+    assert_eq!(
+        fs::read_to_string(claude.join("helper.txt")).unwrap(),
+        "supporting file\n"
+    );
+    assert_eq!(fs::read_to_string(&source).unwrap(), original);
+    // Inspect both the checkout and exported content of every cache slot before
+    // another resolver run could restore the upstream content.
+    for slot in fs::read_dir(project.root.join(".enozunu/cache/v1")).unwrap() {
+        let slot = slot.unwrap().path();
+        for tree in ["repo", "export"] {
+            assert_eq!(
+                fs::read_to_string(slot.join(tree).join("skills/demo-skill/SKILL.md")).unwrap(),
+                original
+            );
+        }
+    }
+    assert_eq!(fs::read(&lock_path).unwrap(), lock);
+    let provenance_path = project.root.join(".enozunu/provenance.json");
+    let provenance = fs::read(&provenance_path).unwrap();
+    let parsed: serde_json::Value = serde_json::from_slice(&provenance).unwrap();
+    let entries = parsed["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 3);
+    assert_eq!(
+        entries[0]["overrides"],
+        serde_json::json!({
+            "file": "SKILL.md", "format": "frontmatter", "operations": [
+                {"key": "disable-model-invocation", "operation": "set", "value": false, "expect": {"type": "value", "value": true}},
+                {"key": "model", "operation": "remove", "expect": {"type": "value", "value": "opus"}}
+            ]
+        })
+    );
+    assert!(entries[1].get("overrides").is_none());
+    assert!(entries[2].get("overrides").is_none());
+    assert_eq!(entries[0]["source"], entries[2]["source"]);
+    materialize_with(&project, LockMode::Frozen).unwrap();
+    assert_eq!(fs::read(claude.join("SKILL.md")).unwrap(), output);
+    assert_eq!(fs::read(&lock_path).unwrap(), lock);
+    assert_eq!(fs::read(&provenance_path).unwrap(), provenance);
+}
+
+#[test]
+fn local_override_failure_preserves_existing_targets_lock_and_provenance() {
+    let project = setup();
+    let local = setup_local_source(&project);
+    let source = local.join("skills/local-skill/SKILL.md");
+    fs::write(&source, "---\nflag: true\n---\nbody\n").unwrap();
+    write_local_manifest(&project);
+    materialize(&project).unwrap();
+    let target = project.root.join(".claude/skills/local-skill/SKILL.md");
+    let original = fs::read(&target).unwrap();
+    let provenance_path = project.root.join(".enozunu/provenance.json");
+    let lock_path = project.root.join("enozunu.lock.json");
+    let provenance = fs::read(&provenance_path).unwrap();
+    let lock = fs::read(&lock_path).unwrap();
+    let manifest_path = project.root.join("enozunu.kdl");
+    let manifest = fs::read_to_string(&manifest_path).unwrap().replace("use-skills \"local-skill\"", r#"use-skills "local-skill"
+        override-skill "local-skill" { frontmatter "SKILL.md" { set "flag" #false { expect #true; } } }"#);
+    fs::write(&manifest_path, manifest).unwrap();
+    for invalid in [
+        "---\nflag: false\n---\nbody\n",
+        "---\nflag: true\nflag: false\n---\n",
+        "# no frontmatter\n",
+    ] {
+        fs::write(&source, invalid).unwrap();
+        let error = materialize(&project).unwrap_err();
+        assert_eq!(error[0].code, DiagnosticCode::ArtifactShape);
+        for context in ["consumer.claude", "local-skill", "SKILL.md", "set", "flag"] {
+            assert!(error[0].message.contains(context), "{}", error[0].message);
+        }
+        assert_eq!(fs::read(&target).unwrap(), original);
+        assert_eq!(fs::read(&provenance_path).unwrap(), provenance);
+        assert_eq!(fs::read(&lock_path).unwrap(), lock);
+        assert_eq!(fs::read_to_string(&source).unwrap(), invalid);
+    }
+    #[cfg(unix)]
+    {
+        let outside = local.join("outside.md");
+        fs::write(&outside, &original).unwrap();
+        fs::remove_file(&source).unwrap();
+        std::os::unix::fs::symlink(&outside, &source).unwrap();
+        let error = materialize(&project).unwrap_err();
+        assert_eq!(error[0].code, DiagnosticCode::UnsafePath);
+        assert_eq!(fs::read(&outside).unwrap(), original);
+        assert_eq!(fs::read(&target).unwrap(), original);
+        assert_eq!(fs::read(&provenance_path).unwrap(), provenance);
+    }
+}

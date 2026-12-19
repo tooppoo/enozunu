@@ -1,6 +1,6 @@
 # Consumer-scoped Skill frontmatter overrides
 
-- Status: Proposed
+- Status: Accepted
 - Created: 2026-12-19T02:20:00Z
 
 ## Context

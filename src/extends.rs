@@ -7,7 +7,10 @@ use std::path::{Path, PathBuf};
 
 use crate::diagnostics::{Diagnostic, DiagnosticCode};
 use crate::git::GitSelector;
-use crate::manifest::{self, LayerId, Manifest, ManifestLayer, RootManifest, SourceReference};
+use crate::manifest::{
+    self, GistArtifactSelector, LayerId, Manifest, ManifestLayer, RootManifest, SourceReference,
+};
+use crate::provenance::{ProvenanceGitSelector, ProvenanceSource};
 use crate::{LockMode, Session};
 
 /// The most `extends` edges a chain may have, counted from the root manifest.
@@ -29,6 +32,43 @@ pub enum ManifestOrigin {
         path: String,
         resolved_revision: String,
     },
+    /// A manifest read from a pinned Gist revision through `extends.gist`.
+    Gist {
+        id: String,
+        revision: String,
+        file: String,
+    },
+}
+
+impl ManifestOrigin {
+    /// The origin as a provenance source object, in the same typed shapes provider sources use.
+    pub fn to_provenance(&self) -> ProvenanceSource {
+        match self {
+            ManifestOrigin::Local {
+                path,
+                resolved_path,
+            } => ProvenanceSource::Local {
+                path: path.clone(),
+                resolved_path: resolved_path.display().to_string(),
+            },
+            ManifestOrigin::Git {
+                url,
+                selector,
+                path,
+                resolved_revision,
+            } => ProvenanceSource::Git {
+                url: url.clone(),
+                selector: ProvenanceGitSelector::from(selector),
+                path: path.clone(),
+                resolved_revision: resolved_revision.clone(),
+            },
+            ManifestOrigin::Gist { id, revision, file } => ProvenanceSource::Gist {
+                id: id.clone(),
+                revision: revision.clone(),
+                file: Some(file.clone()),
+            },
+        }
+    }
 }
 
 /// One manifest of a resolved chain.
@@ -81,6 +121,11 @@ enum ManifestIdentity {
         url: String,
         revision: String,
         path: String,
+    },
+    Gist {
+        id: String,
+        revision: String,
+        file: String,
     },
 }
 
@@ -224,7 +269,9 @@ fn fetch(
         } => {
             session.lock().map_err(|d| vec![d])?;
             require_locked(session, url, selector).map_err(wrap)?;
-            let source = session.resolve_git(url, selector).map_err(wrap)?;
+            let source = session
+                .resolve_git(url, selector)
+                .map_err(|d| wrap(resolving_extends(d)))?;
             let what = format!("`extends` manifest `{path}` in git `{url}`");
             let (file, content_root, text) =
                 fetch_remote_file(&source.content_root, path, &what).map_err(wrap)?;
@@ -248,11 +295,52 @@ fn fetch(
                 },
             })
         }
-        SourceReference::Gist { .. } => Err(wrap(Diagnostic::new(
-            DiagnosticCode::UnsupportedSourceReference,
-            "`extends` supports only `local` and `git` blocks in this build",
-        ))),
+        SourceReference::Gist {
+            id,
+            revision,
+            selector,
+        } => {
+            let GistArtifactSelector::File { path: file } = selector else {
+                unreachable!("a manifest reference never selects a Gist root");
+            };
+            let source = session
+                .resolve_gist(id, revision)
+                .map_err(|d| wrap(resolving_extends(d)))?;
+            let what = format!("`extends` manifest `{file}` in gist `{}`", id.as_str());
+            let (file_abs, content_root, text) =
+                fetch_remote_file(&source.content_root, file, &what).map_err(wrap)?;
+            Ok(Fetched {
+                text,
+                layer: LoadedLayer {
+                    label: format!(
+                        "`{file}` in gist `{}` (revision `{}`)",
+                        id.as_str(),
+                        revision.as_str()
+                    ),
+                    local_base: parent_dir(&file_abs),
+                    content_root: Some(content_root),
+                    origin: ManifestOrigin::Gist {
+                        id: id.as_str().to_owned(),
+                        revision: revision.as_str().to_owned(),
+                        file: file.clone(),
+                    },
+                },
+                identity: ManifestIdentity::Gist {
+                    id: id.as_str().to_owned(),
+                    revision: revision.as_str().to_owned(),
+                    file: file.clone(),
+                },
+            })
+        }
     }
+}
+
+/// Marks a transport failure as the `extends` source's, so it is never read as an artifact source failure.
+fn resolving_extends(diag: Diagnostic) -> Diagnostic {
+    Diagnostic::new(
+        diag.code,
+        format!("failed to resolve the `extends` manifest: {}", diag.message),
+    )
 }
 
 /// In frozen mode, refuses a mutable `extends.git` selector the lock file does not record.

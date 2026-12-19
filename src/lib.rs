@@ -216,7 +216,7 @@ impl<'a> Session<'a> {
     }
 
     /// Resolves one Gist `(id, revision)` once per run, so every source referencing that revision shares one exported content tree.
-    fn resolve_gist(
+    pub(crate) fn resolve_gist(
         &mut self,
         id: &manifest::GistId,
         revision: &CommitSha,
@@ -359,6 +359,9 @@ pub fn run_materialize(
                     operations: entry.skill_overrides.clone(),
                 }
             }),
+            declared_in: chain
+                .uses_extends()
+                .then(|| chain.layer(entry.declared_in).origin.to_provenance()),
         });
         results.push(MaterializedEntry {
             source_name: entry.source_name.clone(),
@@ -373,6 +376,12 @@ pub fn run_materialize(
         project_root,
         &ProvenanceRecord {
             version: PROVENANCE_VERSION,
+            manifest_chain: chain.uses_extends().then(|| {
+                chain
+                    .deepest_first()
+                    .map(|layer| layer.origin.to_provenance())
+                    .collect()
+            }),
             entries: provenance_entries,
         },
     )
@@ -545,13 +554,7 @@ fn provenance_source(reference: &SourceReference, origin: &ResolvedOrigin) -> Pr
             ResolvedOrigin::Git { revision },
         ) => ProvenanceSource::Git {
             url: url.clone(),
-            selector: match selector {
-                GitSelector::Branch(branch) => ProvenanceGitSelector::Branch(branch.clone()),
-                GitSelector::Tag(tag) => ProvenanceGitSelector::Tag(tag.clone()),
-                GitSelector::Revision(sha) => {
-                    ProvenanceGitSelector::Revision(sha.as_str().to_owned())
-                }
-            },
+            selector: ProvenanceGitSelector::from(selector),
             path: path.clone(),
             resolved_revision: revision.clone(),
         },

@@ -7,6 +7,8 @@ They edit only the root manifest they are given: `use-same-*` references and the
 The decision whether anything needs to change uses the effective value, including `use-same-*` expansion.
 The changed manifest is re-validated with the ordinary rules and replaces the file atomically, so every error, no-op, and declined-confirmation path leaves the manifest untouched.
 
+Both commands refuse a manifest that declares [`extends`](manifest.md#inheriting-manifests-with-extends): deciding whether a Skill is already declared or selected would need the inherited manifests, which these commands do not resolve. Edit such a manifest by hand, then check it with `enozunu validate`.
+
 Both commands accept `--manifest` and `--project-root` with the same defaults as every other command.
 For the declaration formats these commands write, see [the manifest format guide](manifest.md).
 

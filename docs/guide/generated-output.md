@@ -130,6 +130,8 @@ Revision-pinned Git sources, Gist sources, and local sources have no lock entrie
 
 `enozunu summon --update` re-resolves every mutable selector and rewrites the lock; this is how a locked ref moves. `enozunu summon --frozen` resolves strictly from the lock, never writes it, and fails with `lock-out-of-date` when the lock is missing or lacks an entry for a mutable source; use it in CI. The lock file is rewritten only when its content changes, and the CLI prints a `created` or `updated` line only for a real file change.
 
+With [`extends`](manifest.md#inheriting-manifests-with-extends), the lock next to the root manifest covers the whole chain: a mutable `extends.git` selector gets an entry exactly like a Skill source, a selector shared by a manifest and an artifact source records one entry, and a lock file next to an inherited manifest is never read. Because a nested manifest is only discovered by reading its parent, `--frozen` stops at the first unlocked `extends.git` selector it finds and names the chain that reached it, always before any target, provenance, or lock write.
+
 A lock guarantees that the same commit is requested, not that the remote still serves it: a commit removed upstream fails resolution with a hint to run `enozunu summon --update`. The design is recorded in [the lockfile ADR](../design/adr/20260724T021001Z_lockfile-based-reproducibility.md).
 
 ## Consumer Skill overrides
@@ -200,6 +202,30 @@ For a materialized Skill with overrides, the entry also records an `overrides` o
 ```
 
 An `expect-absent` condition is recorded as `{"type": "absent"}`. Operation values and expected values are recorded with their declared types. These settings are intended for non-secret configuration.
+
+When the root manifest uses [`extends`](manifest.md#inheriting-manifests-with-extends), the record also carries the manifest chain:
+
+- a top-level `manifest_chain` array listing every manifest of the chain, from the deepest base to the root manifest
+- a `declared_in` object on every entry, naming the manifest whose provider declaration introduced the source
+
+Each manifest is recorded in the same typed shape as a `source` object: `local` with `path` (as given) and `resolved_path`, `git` with `url`, `selector`, `path`, and `resolved_revision`, or `gist` with `id`, `revision`, and `file`. `declared_in` records where a declaration came from and never replaces `source`; a local source declared inside a Git or Gist manifest is traceable through both its `declared_in` remote manifest and its `source.resolved_path`. Instruction entries keep `kind: "instruction"` and the target node name as `source_name`. A run without `extends` records neither field.
+
+```json
+{
+  "version": 1,
+  "manifest_chain": [
+    {
+      "type": "git",
+      "url": "https://github.com/example/enozunu-config",
+      "selector": { "type": "tag", "value": "v1.2.0" },
+      "path": "enozunu.kdl",
+      "resolved_revision": "468aac8caed5f0c3b859b8286968e2c78e2b8760"
+    },
+    { "type": "local", "path": "enozunu.kdl", "resolved_path": "/work/project/enozunu.kdl" }
+  ],
+  "entries": ["..."]
+}
+```
 
 `provenance.json` is not a lockfile, and it is never used as a resolution input. The resolution input is `enozunu.lock.json`; provenance stays the write-only record of what the last run materialized. Because the record is inspection-only output rather than a read-back contract, its shape may change without a version bump; the rationale is recorded in [the Git exact revision selector ADR](../design/adr/20260712T155345Z_git-exact-revision-selector.md#compatibility).
 

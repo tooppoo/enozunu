@@ -130,3 +130,39 @@ case "summon --frozen refuses an unlocked inherited manifest before any write" {
     }
   }
 }
+
+# The Gist case reuses the configuration repository as the Gist's content: a
+# workspace-local `GIT_CONFIG_GLOBAL` rewrites the Gist remote to it, so the
+# real resolver performs the exact-revision checkout offline.
+case "summon inherits a pinned gist manifest and records the manifest chain" {
+  $ printf '[url "file://%s/config-repo"]\n\tinsteadOf = https://gist.github.com/2decf6c462d9b4418f2.git\n' "$PWD" > fake-gitconfig
+  $ rm enozunu.kdl
+  write <"enozunu.kdl"> ```
+    enozunu config-version=1 {
+      extends {
+        gist {
+          id "2decf6c462d9b4418f2"
+          revision "PINNED_REVISION"
+          file "enozunu.kdl"
+        }
+      }
+      consumer {
+        claude {
+          use-skills "review"
+        }
+      }
+    }
+    ```
+  $ head=$(git -C config-repo rev-parse HEAD) && sed -i "s/PINNED_REVISION/$head/" enozunu.kdl
+  $ GIT_CONFIG_GLOBAL="$PWD/fake-gitconfig" GIT_CONFIG_NOSYSTEM=1 enozunu summon
+  assert {
+    exit 0
+    file <".claude/skills/review/SKILL.md"> exists
+    file <"CLAUDE.md"> contains "Shared base OLD"
+    file <".enozunu/provenance.json"> contains "\"manifest_chain\""
+    file <".enozunu/provenance.json"> contains "\"type\": \"gist\""
+    file <".enozunu/provenance.json"> contains "\"declared_in\""
+    # A pinned Gist is immutable, so the lock records nothing for it.
+    file <"enozunu.lock.json"> contains "\"entries\": []"
+  }
+}

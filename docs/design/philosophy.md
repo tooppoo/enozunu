@@ -16,14 +16,14 @@ It does not replace them.
 The job of Enozunu is narrower:
 
 ```text
-declare source -> resolve source -> materialize to target AI-native path
+declare source -> resolve source -> apply explicit consumer changes -> materialize to target AI-native path
 ```
 
 The supported target AIs are Claude and Codex. Enozunu materializes into each target's native path without converting the artifact between target formats. It does not convert a Claude Markdown agent into a Codex TOML agent, or the reverse. See [the Claude and Codex materialization ADR](adr/20260711T184657Z_materialize-claude-and-codex-without-semantic-conversion.md).
 
 ## Declarations, Not Runtime Semantics
 
-Enozunu manages where configuration comes from and where it is materialized.
+Enozunu manages where configuration comes from and where it is materialized. A consumer can explicitly declare structural changes to its generated artifact, such as setting or removing Skill frontmatter fields and checking expected source values. The provider defines the reusable source, the consumer owns the local selection and changes, and Enozunu applies those declarations mechanically. See [the Skill frontmatter overrides ADR](adr/20261219T022000Z_consumer-skill-frontmatter-overrides.md).
 
 It does not certify what the target AI will do with the generated files.
 It does not promise that a Skill or agent reused across target AIs will behave the same way.
@@ -52,9 +52,7 @@ Target AI-native directories such as `.claude/`, `.agents/`, and `.codex/` may b
 
 Root instruction files (`CLAUDE.md` / `AGENTS.md`) generated through `provider.instructions` follow the same non-collaboration rule — they are replaced whole on summon — but the opposite Git convention: they are committed, because target AIs read them before summon can run. The composition stays limited to user-authored content and mechanical projections of manifest declarations; a `when` usage annotation is inserted verbatim and never evaluated, keeping instruction semantics with the target AI. See [the root repository instructions ADR](adr/20260803T172859Z_generate-root-repository-instructions-from-manifest.md) and [the generated output guide](../guide/generated-output.md#root-instruction-files).
 
-If manual editing is required,
-manage the target AI-native directory directly,
-or change the provider-side source that Enozunu materializes.
+Declare supported consumer overrides in the manifest. Other manual changes require managing the target AI-native directory directly or changing the provider-side source that Enozunu materializes.
 
 ## Human and Machine File Formats
 

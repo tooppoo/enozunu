@@ -132,6 +132,12 @@ Revision-pinned Git sources, Gist sources, and local sources have no lock entrie
 
 A lock guarantees that the same commit is requested, not that the remote still serves it: a commit removed upstream fails resolution with a hint to run `enozunu summon --update`. The design is recorded in [the lockfile ADR](../design/adr/20260724T021001Z_lockfile-based-reproducibility.md).
 
+## Consumer Skill overrides
+
+For a Skill selected with `override-skill`, summon resolves the original source through the usual lock-first pipeline, checks and renders its frontmatter, and prepares a separate target directory before replacing the existing Skill. This leaves the source, resolver cache, and generated Skill for any other consumer intact. A failed override or source expectation preserves existing generated targets and the previous provenance record. Skills without overrides continue to be copied verbatim.
+
+The manifest holds override intent, and `enozunu.lock.json` continues to record only source revisions. `summon --frozen` uses the recorded revisions and repeats the declared operations against that source. Local source content may change independently of the lock. See [Skill Frontmatter Overrides](manifest.md#skill-frontmatter-overrides).
+
 ## Inspecting Provenance
 
 `.enozunu/provenance.json` records the previous materialization result.
@@ -174,6 +180,26 @@ For a Gist source, the `source` object records:
 A Skill Gist materializes the root of the pinned revision, so its `source` object records no `file` key.
 
 A Gist source is recorded as `type: "gist"`, never as `type: "git"`, even though Git transport materializes it. The recorded `revision` equals the pinned Gist revision.
+
+For a materialized Skill with overrides, the entry also records an `overrides` object describing the applied operations and any checked expectations. The same source selected by another consumer can have a different object or omit it entirely. Entries without overrides omit this field.
+
+```json
+{
+  "file": "SKILL.md",
+  "format": "frontmatter",
+  "operations": [
+    {
+      "key": "disable-model-invocation",
+      "operation": "set",
+      "value": false,
+      "expect": { "type": "value", "value": true }
+    },
+    { "key": "model", "operation": "remove" }
+  ]
+}
+```
+
+An `expect-absent` condition is recorded as `{"type": "absent"}`. Operation values and expected values are recorded with their declared types. These settings are intended for non-secret configuration.
 
 `provenance.json` is not a lockfile, and it is never used as a resolution input. The resolution input is `enozunu.lock.json`; provenance stays the write-only record of what the last run materialized. Because the record is inspection-only output rather than a read-back contract, its shape may change without a version bump; the rationale is recorded in [the Git exact revision selector ADR](../design/adr/20260712T155345Z_git-exact-revision-selector.md#compatibility).
 

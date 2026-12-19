@@ -112,7 +112,7 @@ pub fn load_manifest(
 }
 
 /// The lock file lives next to the root manifest: one lock covers the whole `extends` chain, and a lock beside an inherited manifest is never read.
-fn lock_path_for(manifest_path: &Path) -> PathBuf {
+pub(crate) fn lock_path_for(manifest_path: &Path) -> PathBuf {
     let manifest_dir = match manifest_path.parent() {
         Some(dir) if !dir.as_os_str().is_empty() => dir,
         _ => Path::new("."),
@@ -141,7 +141,7 @@ pub(crate) struct Session<'a> {
 }
 
 impl<'a> Session<'a> {
-    fn new(git: &'a dyn GitResolver, lock_mode: LockMode, lock_path: PathBuf) -> Self {
+    pub(crate) fn new(git: &'a dyn GitResolver, lock_mode: LockMode, lock_path: PathBuf) -> Self {
         Self {
             git,
             lock_mode,

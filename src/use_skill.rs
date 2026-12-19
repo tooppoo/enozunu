@@ -12,6 +12,7 @@ use std::path::Path;
 use kdl::KdlDocument;
 
 use crate::diagnostics::{Diagnostic, DiagnosticCode};
+use crate::git::GitResolver;
 use crate::manifest::{self, TargetAi};
 use crate::manifest_edit::{
     append_back, child_indent, child_mut, commit_edit, kdl_string, load_manifest_for_edit,
@@ -37,11 +38,16 @@ pub enum UseSkillOutcome {
 /// present on the Skill in the target's effective declarations is dropped, and one new direct
 /// declaration carrying only the missing rules is appended — existing declarations,
 /// `use-same-skills` references, and their referenced targets are never edited.
+///
+/// `resolver` resolves the Git sources of the manifest's `extends` chain, if it declares one:
+/// the effective declarations above include what the manifest inherits, while only the root
+/// manifest is edited.
 pub fn run_use_skill(
     manifest_path: &Path,
     consumer: &str,
     skill_id: &str,
     whens: &[String],
+    resolver: &dyn GitResolver,
 ) -> Result<UseSkillOutcome, Vec<Diagnostic>> {
     let target_ai = match consumer {
         "claude" => TargetAi::Claude,
@@ -71,7 +77,8 @@ pub fn run_use_skill(
         }
     }
 
-    let (text, parsed) = load_manifest_for_edit(manifest_path)?;
+    let base = load_manifest_for_edit(manifest_path, resolver)?;
+    let parsed = &base.manifest;
 
     // The selection must reference an effectively declared Skill source; parse-time
     // validation enforces the same rule for hand-written selections.
@@ -133,7 +140,7 @@ pub fn run_use_skill(
 
     commit_edit(
         manifest_path,
-        &text,
+        base,
         &format!("selecting skill `{skill_id}` for `{consumer}`"),
         |doc| insert_use_skills(doc, target_ai, skill_id, &appended_whens),
     )?;
@@ -146,11 +153,22 @@ pub fn run_use_skill(
 /// Skill selection sequence: selections concatenate in declaration order, so appending last
 /// leaves every existing declaration — including `use-same-skills` — in place and unchanged.
 fn insert_use_skills(doc: &mut KdlDocument, target_ai: TargetAi, skill_id: &str, whens: &[String]) {
-    // `manifest::parse` succeeded, so the document has exactly one root node holding the
-    // `consumer` block that validation requires.
+    // The manifest loaded successfully, so the document has exactly one root node. A
+    // standalone manifest always has a `consumer` block; a manifest in an `extends` chain may
+    // leave every selection to the manifests it extends, so the block is created when missing.
     let root = &mut doc.nodes_mut()[0];
-    let consumer =
-        child_mut(root, "consumer").expect("a parsed manifest declares a `consumer` block");
+    let Some(consumer) = child_mut(root, "consumer") else {
+        let indent = child_indent(root);
+        let target_indent = format!("{indent}  ");
+        let inner = format!("{target_indent}  ");
+        let snippet = format!(
+            "consumer {{\n{target_indent}{target} {{\n{inner}{declaration}\n{target_indent}}}\n{indent}}}",
+            target = target_ai.as_str(),
+            declaration = declaration_snippet(skill_id, whens, &inner),
+        );
+        append_back(root, parse_snippet_node(&snippet), &indent);
+        return;
+    };
 
     let Some(target) = child_mut(consumer, target_ai.as_str()) else {
         let indent = child_indent(consumer);
@@ -186,6 +204,27 @@ fn declaration_snippet(skill_id: &str, whens: &[String], indent: &str) -> String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A resolver for manifests without a Git `extends` source, which never reach it.
+    struct NoGit;
+
+    impl GitResolver for NoGit {
+        fn resolve(
+            &self,
+            request: &crate::git::GitResolutionRequest,
+        ) -> Result<crate::git::ResolvedSource, crate::git::GitError> {
+            unreachable!("unexpected Git resolution of {}", request.url)
+        }
+    }
+
+    fn run_use_skill(
+        manifest_path: &Path,
+        consumer: &str,
+        skill_id: &str,
+        whens: &[String],
+    ) -> Result<UseSkillOutcome, Vec<Diagnostic>> {
+        super::run_use_skill(manifest_path, consumer, skill_id, whens, &NoGit)
+    }
     use std::fs;
 
     fn write_manifest(dir: &Path, text: &str) -> std::path::PathBuf {

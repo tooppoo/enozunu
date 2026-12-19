@@ -266,13 +266,13 @@ impl Consumer {
 ///
 /// Validation collects evidence rather than failing fast: a single run reports as many user-fixable errors as possible.
 /// A standalone manifest is a chain of one layer, so this is `parse_layer` followed by `compose` over that one layer.
-/// A manifest that declares `extends` is rejected here: resolving the chain needs filesystem and network access that only the resolution layer has, so callers that can resolve it use `parse_root` instead.
+/// A manifest that declares `extends` is rejected here: resolving the chain needs the manifest's location and filesystem or network access, so callers load such a manifest from its file through the resolution layer instead.
 pub fn parse(text: &str) -> Result<Manifest, Vec<Diagnostic>> {
     match parse_root(text)? {
         RootManifest::Standalone(manifest) => Ok(manifest),
         RootManifest::Extends(_) => Err(vec![Diagnostic::new(
             DiagnosticCode::ManifestShape,
-            "manifest declares `extends`, which this command does not support; edit the declarations in the manifest that holds them, or run `enozunu validate` / `enozunu summon` on the extending manifest",
+            "manifest declares `extends`, which parsing text alone cannot resolve; load the manifest from its file so its chain can be resolved",
         )]),
     }
 }

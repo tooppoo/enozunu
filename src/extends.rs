@@ -90,7 +90,17 @@ pub(crate) fn load(
             format!("failed to read {}: {e}", manifest_path.display()),
         )]
     })?;
+    load_text(manifest_path, &text, session)
+}
 
+/// Like [`load`], with `text` standing in for the file's current contents.
+///
+/// A manifest-editing command validates its candidate this way before replacing the file: the candidate takes the root manifest's place in the chain, so it is checked against everything it inherits.
+pub(crate) fn load_text(
+    manifest_path: &Path,
+    text: &str,
+    session: &mut Session,
+) -> Result<(Manifest, ManifestChain), Vec<Diagnostic>> {
     // Relative `local.path` values resolve from the manifest file's directory, not the process working directory.
     let manifest_dir = match manifest_path.parent() {
         Some(dir) if !dir.as_os_str().is_empty() => dir,
@@ -106,7 +116,7 @@ pub(crate) fn load(
         content_root: None,
     };
 
-    let root_layer = match manifest::parse_root(&text)? {
+    let root_layer = match manifest::parse_root(text)? {
         RootManifest::Standalone(manifest) => {
             return Ok((manifest, ManifestChain { layers: vec![root] }));
         }

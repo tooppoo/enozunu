@@ -537,28 +537,167 @@ enozunu config-version=1 {
     }
 }
 
-#[test]
-fn manifest_editing_commands_refuse_a_manifest_that_declares_extends() {
-    let ws = Workspace::new();
-    write_shared_base(&ws);
-    let manifest = ws.write(
-        "project/enozunu.kdl",
-        r#"
+/// A project manifest that extends the shared base and declares nothing itself, leaving the effective `consumer` to the base.
+const EXTENDING_ONLY: &str = r#"
+enozunu config-version=1 {
+  extends { local { path "../shared/enozunu.kdl" } }
+}
+"#;
+
+/// A project manifest that extends the shared base and declares an empty Claude consumer.
+const EXTENDING_WITH_CONSUMER: &str = r#"
 enozunu config-version=1 {
   extends { local { path "../shared/enozunu.kdl" } }
   consumer { claude {} }
 }
-"#,
+"#;
+
+/// Gives the shared base a `consumer` block with `targets` inside.
+fn base_consumer(ws: &Workspace, targets: &str) {
+    let base = ws.read("shared/enozunu.kdl");
+    let base = base.replacen(
+        "  }\n}\n",
+        &format!("  }}\n  consumer {{ {targets} }}\n}}\n"),
+        1,
     );
-    let before = fs::read_to_string(&manifest).unwrap();
+    ws.write("shared/enozunu.kdl", &base);
+}
 
-    let diags = enozunu::use_skill::run_use_skill(&manifest, "claude", "review", &[]).unwrap_err();
+#[test]
+fn use_skill_selects_an_inherited_skill_by_editing_only_the_root_manifest() {
+    let ws = Workspace::new();
+    write_shared_base(&ws);
+    base_consumer(&ws, "codex {}");
+    let manifest = ws.write("project/enozunu.kdl", EXTENDING_ONLY);
+    let base_before = ws.read("shared/enozunu.kdl");
 
+    let outcome = enozunu::use_skill::run_use_skill(&manifest, "claude", "review", &[], &NoGit);
+
+    assert_eq!(
+        outcome.unwrap(),
+        enozunu::use_skill::UseSkillOutcome::Selected {
+            appended_whens: vec![]
+        }
+    );
+    assert_eq!(ws.read("shared/enozunu.kdl"), base_before);
     assert!(
-        diags
-            .iter()
-            .any(|d| d.message.contains("declares `extends`")),
+        ws.read("project/enozunu.kdl")
+            .contains("consumer {\n    claude {\n      use-skills \"review\"\n    }\n  }"),
+        "{}",
+        ws.read("project/enozunu.kdl")
+    );
+    ws.summon().unwrap();
+    assert!(ws.exists("project/.claude/skills/review/SKILL.md"));
+}
+
+#[test]
+fn use_skill_is_a_no_op_for_a_skill_a_base_already_selects() {
+    let ws = Workspace::new();
+    write_shared_base(&ws);
+    base_consumer(&ws, r#"claude { use-skills "review" }"#);
+    let manifest = ws.write("project/enozunu.kdl", EXTENDING_ONLY);
+
+    let outcome = enozunu::use_skill::run_use_skill(&manifest, "claude", "review", &[], &NoGit);
+
+    assert_eq!(
+        outcome.unwrap(),
+        enozunu::use_skill::UseSkillOutcome::AlreadySelected
+    );
+    assert_eq!(ws.read("project/enozunu.kdl"), EXTENDING_ONLY);
+}
+
+#[test]
+fn use_skill_cannot_add_a_when_to_a_selection_a_base_owns() {
+    let ws = Workspace::new();
+    write_shared_base(&ws);
+    base_consumer(&ws, r#"claude { use-skills "review" }"#);
+    let manifest = ws.write("project/enozunu.kdl", EXTENDING_ONLY);
+
+    let diags = enozunu::use_skill::run_use_skill(
+        &manifest,
+        "claude",
+        "review",
+        &["reviewing a change".to_owned()],
+        &NoGit,
+    )
+    .unwrap_err();
+
+    let base = ws.dir.join("shared/enozunu.kdl");
+    assert!(
+        diags.iter().any(|d| d.message.contains(&format!(
+            "selects skill `review`, which manifest `{}`, a manifest it extends, already selects for `claude`",
+            base.display()
+        ))),
         "{diags:?}"
     );
-    assert_eq!(fs::read_to_string(&manifest).unwrap(), before);
+    assert_eq!(ws.read("project/enozunu.kdl"), EXTENDING_ONLY);
+}
+
+#[test]
+fn add_skill_is_a_no_op_for_the_source_a_base_already_declares() {
+    let ws = Workspace::new();
+    write_shared_base(&ws);
+    let manifest = ws.write("project/enozunu.kdl", EXTENDING_WITH_CONSUMER);
+
+    // The base spells the path relative to its own directory; the command compares locations.
+    let outcome = enozunu::add_skill::run_add_skill(
+        &manifest,
+        "review",
+        "shared/skills/review",
+        &ws.dir,
+        &NoGit,
+    );
+
+    assert_eq!(
+        outcome.unwrap(),
+        enozunu::add_skill::AddSkillOutcome::AlreadyDeclared
+    );
+    assert_eq!(ws.read("project/enozunu.kdl"), EXTENDING_WITH_CONSUMER);
+}
+
+#[test]
+fn add_skill_cannot_replace_a_source_a_base_declares() {
+    let ws = Workspace::new();
+    write_shared_base(&ws);
+    ws.skill("other/review");
+    let manifest = ws.write("project/enozunu.kdl", EXTENDING_WITH_CONSUMER);
+
+    let diag = only(
+        enozunu::add_skill::run_add_skill(&manifest, "review", "other/review", &ws.dir, &NoGit)
+            .unwrap_err(),
+    );
+
+    assert_eq!(diag.code, DiagnosticCode::DuplicateSourceName);
+    assert_eq!(
+        diag.message,
+        format!(
+            "skill `review` is already declared with a different source in manifest `{}`, which {} extends; `extends` composes additively, so an inherited declaration cannot be replaced",
+            ws.dir.join("shared/enozunu.kdl").display(),
+            manifest.display()
+        )
+    );
+    assert_eq!(ws.read("project/enozunu.kdl"), EXTENDING_WITH_CONSUMER);
+}
+
+#[test]
+fn add_skill_declares_a_new_skill_in_the_root_manifest_only() {
+    let ws = Workspace::new();
+    write_shared_base(&ws);
+    ws.skill("project/skills/local");
+    let manifest = ws.write("project/enozunu.kdl", EXTENDING_WITH_CONSUMER);
+    let base_before = ws.read("shared/enozunu.kdl");
+
+    let outcome = enozunu::add_skill::run_add_skill(
+        &manifest,
+        "local",
+        "project/skills/local",
+        &ws.dir,
+        &NoGit,
+    );
+
+    assert!(outcome.is_ok(), "{outcome:?}");
+    assert_eq!(ws.read("shared/enozunu.kdl"), base_before);
+    let root = ws.read("project/enozunu.kdl");
+    assert!(root.contains("skill \"local\""), "{root}");
+    assert!(root.contains("path \"skills/local\""), "{root}");
 }

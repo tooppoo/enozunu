@@ -1,9 +1,10 @@
 //! Shared machinery for format-preserving edits of `enozunu.kdl`.
 //!
-//! Every manifest-editing command follows the same discipline: read and parse the manifest
-//! with the ordinary rules, mutate a fresh KDL syntax tree (which round-trips comments,
-//! order, and formatting the edit does not touch), re-validate the candidate, and replace
-//! the file atomically. This module owns that discipline plus the KDL formatting helpers,
+//! Every manifest-editing command follows the same discipline: read the manifest and resolve
+//! its effective value with the ordinary rules (its whole `extends` chain, if it declares one),
+//! mutate a fresh KDL syntax tree of the root manifest only (which round-trips comments,
+//! order, and formatting the edit does not touch), re-validate the candidate in the root's
+//! place in the chain, and replace the file atomically. This module owns that discipline plus the KDL formatting helpers,
 //! so each command contributes only its own node placement and snippets.
 
 use std::io::Write;
@@ -12,18 +13,32 @@ use std::path::Path;
 use kdl::{KdlDocument, KdlDocumentFormat, KdlNode};
 
 use crate::diagnostics::{Diagnostic, DiagnosticCode};
+use crate::extends::{self, ManifestChain};
+use crate::git::GitResolver;
 use crate::manifest;
+use crate::{LockMode, Session};
 
-/// Reads and parses the manifest, refusing a symlinked manifest path.
+/// The manifest an edit starts from: its text, its effective value, and the chain that value was composed from.
+///
+/// The session that resolved the chain is kept for re-validating the candidate, so each remote manifest source is resolved once per command. It reads the lock file but never writes it: lock semantics stay with `summon`.
+pub(crate) struct EditBase<'a> {
+    pub text: String,
+    pub manifest: manifest::Manifest,
+    pub chain: ManifestChain,
+    session: Session<'a>,
+}
+
+/// Reads the manifest and resolves its effective value, refusing a symlinked manifest path.
 ///
 /// The atomic replace renames over `manifest_path`, which would sever a symlink and fork the
 /// configuration between the link and its old target; symlinked manifests are refused
 /// outright, matching how symlinked sources are treated everywhere else. The pre-edit
-/// manifest must satisfy the ordinary parse rules; editing around an invalid manifest could
-/// entrench the very declarations validation rejects.
-pub(crate) fn load_manifest_for_edit(
+/// manifest must satisfy the ordinary validation rules, chain included; editing around an
+/// invalid manifest could entrench the very declarations validation rejects.
+pub(crate) fn load_manifest_for_edit<'a>(
     manifest_path: &Path,
-) -> Result<(String, manifest::Manifest), Vec<Diagnostic>> {
+    resolver: &'a dyn GitResolver,
+) -> Result<EditBase<'a>, Vec<Diagnostic>> {
     if manifest_path
         .symlink_metadata()
         .is_ok_and(|m| m.is_symlink())
@@ -43,8 +58,18 @@ pub(crate) fn load_manifest_for_edit(
             format!("failed to read {}: {e}", manifest_path.display()),
         )]
     })?;
-    let parsed = manifest::parse(&text)?;
-    Ok((text, parsed))
+    let mut session = Session::new(
+        resolver,
+        LockMode::Locked,
+        crate::lock_path_for(manifest_path),
+    );
+    let (manifest, chain) = extends::load_text(manifest_path, &text, &mut session)?;
+    Ok(EditBase {
+        text,
+        manifest,
+        chain,
+        session,
+    })
 }
 
 /// Applies `edit` to a fresh syntax tree of `text`, re-validates, and replaces atomically.
@@ -53,17 +78,20 @@ pub(crate) fn load_manifest_for_edit(
 /// diagnostic emitted when the candidate fails validation and the manifest is left untouched.
 pub(crate) fn commit_edit(
     manifest_path: &Path,
-    text: &str,
+    base: EditBase<'_>,
     action: &str,
     edit: impl FnOnce(&mut KdlDocument),
 ) -> Result<(), Vec<Diagnostic>> {
+    let EditBase {
+        text, mut session, ..
+    } = base;
     let mut doc: KdlDocument = text
         .parse()
-        .expect("text already parsed successfully via manifest::parse");
+        .expect("text already loaded successfully as a manifest");
     edit(&mut doc);
 
     let candidate = doc.to_string();
-    if let Err(mut inner) = manifest::parse(&candidate) {
+    if let Err(mut inner) = extends::load_text(manifest_path, &candidate, &mut session) {
         let mut diags = vec![Diagnostic::new(
             DiagnosticCode::ManifestShape,
             format!(

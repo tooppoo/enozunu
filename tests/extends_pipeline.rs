@@ -396,7 +396,8 @@ fn an_error_inside_an_inherited_manifest_names_it_and_the_chain() {
 
 #[test]
 fn unreadable_manifest_sources_fail_before_any_write() {
-    let cases: Vec<(&str, Box<dyn Fn(&Workspace)>, DiagnosticCode)> = vec![
+    #[allow(unused_mut)]
+    let mut cases: Vec<(&str, Box<dyn Fn(&Workspace)>, DiagnosticCode)> = vec![
         (
             "missing",
             Box::new(|_| {}),
@@ -415,19 +416,21 @@ fn unreadable_manifest_sources_fail_before_any_write() {
             }),
             DiagnosticCode::ArtifactShape,
         ),
-        (
-            "symlink",
-            Box::new(|ws| {
-                ws.write("shared/real.kdl", "enozunu config-version=1 {}");
-                std::os::unix::fs::symlink(
-                    ws.dir.join("shared/real.kdl"),
-                    ws.dir.join("shared/base.kdl"),
-                )
-                .unwrap();
-            }),
-            DiagnosticCode::UnsafePath,
-        ),
     ];
+    // Creating a symlink needs privileges on Windows, matching how the other pipeline tests gate symlink cases.
+    #[cfg(unix)]
+    cases.push((
+        "symlink",
+        Box::new(|ws| {
+            ws.write("shared/real.kdl", "enozunu config-version=1 {}");
+            std::os::unix::fs::symlink(
+                ws.dir.join("shared/real.kdl"),
+                ws.dir.join("shared/base.kdl"),
+            )
+            .unwrap();
+        }),
+        DiagnosticCode::UnsafePath,
+    ));
 
     for (case, arrange, code) in cases {
         let ws = Workspace::new();

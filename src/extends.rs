@@ -5,9 +5,10 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::Session;
 use crate::diagnostics::{Diagnostic, DiagnosticCode};
+use crate::git::GitSelector;
 use crate::manifest::{self, LayerId, Manifest, ManifestLayer, RootManifest, SourceReference};
+use crate::{LockMode, Session};
 
 /// The most `extends` edges a chain may have, counted from the root manifest.
 pub const MAX_EXTENDS_EDGES: usize = 32;
@@ -20,6 +21,13 @@ pub enum ManifestOrigin {
     Local {
         path: String,
         resolved_path: PathBuf,
+    },
+    /// A manifest read from a resolved Git checkout through `extends.git`.
+    Git {
+        url: String,
+        selector: GitSelector,
+        path: String,
+        resolved_revision: String,
     },
 }
 
@@ -68,6 +76,12 @@ impl ManifestChain {
 #[derive(Debug, PartialEq, Eq)]
 enum ManifestIdentity {
     Local(PathBuf),
+    /// URL identity is the raw declared string, exactly as Git source resolution keys it; no URL normalization is introduced for manifests.
+    Git {
+        url: String,
+        revision: String,
+        path: String,
+    },
 }
 
 /// An inherited manifest fetched from its source, not yet parsed.
@@ -164,8 +178,7 @@ fn load_chain(
             )]);
         }
 
-        let fetched = fetch(reference.source(), &loaded[declaring.depth()], session)
-            .map_err(|d| vec![in_chain(d, &loaded)])?;
+        let fetched = fetch(reference.source(), &loaded, session)?;
 
         if identities.contains(&fetched.identity) {
             loaded.push(fetched.layer);
@@ -192,19 +205,141 @@ fn load_chain(
     Ok((manifest, ManifestChain { layers: loaded }))
 }
 
-/// Fetches the manifest `reference` names, resolving it in the context of the manifest that declares it.
+/// Fetches the manifest `reference` names, resolving it in the context of the manifest that declares it — the last of `loaded`.
+///
+/// Errors are prefixed with the declaring manifest and the chain that reached it, except a lock file failure, which concerns the run rather than any manifest.
 fn fetch(
     reference: &SourceReference,
-    declaring: &LoadedLayer,
-    _session: &mut Session,
-) -> Result<Fetched, Diagnostic> {
+    loaded: &[LoadedLayer],
+    session: &mut Session,
+) -> Result<Fetched, Vec<Diagnostic>> {
+    let declaring = loaded.last().expect("the chain is never empty");
+    let wrap = |d| vec![in_chain(d, loaded)];
     match reference {
-        SourceReference::Local { path } => fetch_local(path, declaring),
-        SourceReference::Git { .. } | SourceReference::Gist { .. } => Err(Diagnostic::new(
+        SourceReference::Local { path } => fetch_local(path, declaring).map_err(wrap),
+        SourceReference::Git {
+            url,
+            selector,
+            path,
+        } => {
+            session.lock().map_err(|d| vec![d])?;
+            require_locked(session, url, selector).map_err(wrap)?;
+            let source = session.resolve_git(url, selector).map_err(wrap)?;
+            let what = format!("`extends` manifest `{path}` in git `{url}`");
+            let (file, content_root, text) =
+                fetch_remote_file(&source.content_root, path, &what).map_err(wrap)?;
+            Ok(Fetched {
+                text,
+                layer: LoadedLayer {
+                    label: format!("`{path}` in git `{url}` ({})", describe_selector(selector)),
+                    local_base: parent_dir(&file),
+                    content_root: Some(content_root),
+                    origin: ManifestOrigin::Git {
+                        url: url.clone(),
+                        selector: selector.clone(),
+                        path: path.clone(),
+                        resolved_revision: source.commit.clone(),
+                    },
+                },
+                identity: ManifestIdentity::Git {
+                    url: url.clone(),
+                    revision: source.commit,
+                    path: path.clone(),
+                },
+            })
+        }
+        SourceReference::Gist { .. } => Err(wrap(Diagnostic::new(
             DiagnosticCode::UnsupportedSourceReference,
-            "`extends` supports only a `local` block in this build",
-        )),
+            "`extends` supports only `local` and `git` blocks in this build",
+        ))),
     }
+}
+
+/// In frozen mode, refuses a mutable `extends.git` selector the lock file does not record.
+///
+/// A nested `extends` is only discovered by reading its parent, so frozen mode cannot list every missing entry up front; it fails at the first one, naming the chain that reached it, and always before any target, provenance, or lock write.
+fn require_locked(
+    session: &mut Session,
+    url: &str,
+    selector: &GitSelector,
+) -> Result<(), Diagnostic> {
+    if session.lock_mode != LockMode::Frozen || matches!(selector, GitSelector::Revision(_)) {
+        return Ok(());
+    }
+    let lock_path = session.lock_path.display().to_string();
+    let lock = session.lock()?;
+    if !lock.exists {
+        return Err(Diagnostic::new(
+            DiagnosticCode::LockOutOfDate,
+            format!(
+                "cannot materialize with --frozen: {lock_path} not found; run `enozunu summon` to create it"
+            ),
+        ));
+    }
+    if lock
+        .locked
+        .contains_key(&(url.to_owned(), selector.clone()))
+    {
+        return Ok(());
+    }
+    Err(Diagnostic::new(
+        DiagnosticCode::LockOutOfDate,
+        format!(
+            "cannot materialize with --frozen: `extends` source `{url}` ({}) has no entry in {lock_path}; run `enozunu summon` to lock it",
+            describe_selector(selector)
+        ),
+    ))
+}
+
+fn describe_selector(selector: &GitSelector) -> String {
+    match selector {
+        GitSelector::Branch(branch) => format!("branch `{branch}`"),
+        GitSelector::Tag(tag) => format!("tag `{tag}`"),
+        GitSelector::Revision(revision) => format!("revision `{}`", revision.as_str()),
+    }
+}
+
+/// Reads a manifest file inside a resolved remote content tree.
+///
+/// The file must exist, must not itself be a symlink, and must stay inside the content root after canonicalization, so a link inside the remote content cannot point the manifest elsewhere. Returns the canonical file, the canonical content root, and the text.
+fn fetch_remote_file(
+    content_root: &Path,
+    path: &str,
+    what: &str,
+) -> Result<(PathBuf, PathBuf, String), Diagnostic> {
+    let root = content_root.canonicalize().map_err(|e| {
+        Diagnostic::new(
+            DiagnosticCode::Io,
+            format!("failed to resolve the content root of {what}: {e}"),
+        )
+    })?;
+    let abs = root.join(path);
+    match abs.symlink_metadata() {
+        Ok(metadata) if metadata.is_symlink() => {
+            return Err(Diagnostic::new(
+                DiagnosticCode::UnsafePath,
+                format!("{what} is a symlink; symlinked manifests are not read"),
+            ));
+        }
+        Ok(_) => {}
+        Err(_) => {
+            return Err(Diagnostic::new(
+                DiagnosticCode::SourcePathNotFound,
+                format!("{what} does not exist in the resolved source"),
+            ));
+        }
+    }
+    let canon = abs.canonicalize().map_err(|e| {
+        Diagnostic::new(DiagnosticCode::Io, format!("failed to resolve {what}: {e}"))
+    })?;
+    if !canon.starts_with(&root) {
+        return Err(Diagnostic::new(
+            DiagnosticCode::UnsafePath,
+            format!("{what} escapes the resolved source"),
+        ));
+    }
+    let text = read_manifest_file(&canon, what)?;
+    Ok((canon, root, text))
 }
 
 /// Fetches an `extends.local` manifest, relative to the declaring manifest's directory.

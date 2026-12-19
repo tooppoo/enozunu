@@ -1,7 +1,7 @@
 //! Resolves a manifest's `extends` chain and composes the effective manifest.
 //!
 //! The manifest module parses each manifest as a layer and composes layers, but never touches the filesystem or the network. This module owns that side: it fetches each inherited manifest through the same source resolution the provider sources use, keeps the origin of every layer for diagnostics, `local` path resolution, and provenance, and rejects cycles and over-deep chains.
-//! See docs/design/adr/20261219T120000Z_manifest-inheritance-with-extends.md for the inheritance contract.
+//! See docs/design/adr/20261219T060100Z_manifest-inheritance-with-extends.md for the inheritance contract.
 
 use std::path::{Path, PathBuf};
 

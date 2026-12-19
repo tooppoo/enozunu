@@ -637,7 +637,7 @@ The lock file next to the root manifest is the only lock for the whole chain; a 
 
 `enozunu validate` resolves the chain too, reading — but never writing — the lock file. Manifest editing commands (`add-skill`, `use-skill`) refuse a manifest that declares `extends`; see [the manifest editing guide](manifest-editing.md).
 
-The inheritance boundaries are recorded in [the manifest inheritance ADR](../design/adr/20261219T120000Z_manifest-inheritance-with-extends.md).
+The inheritance boundaries are recorded in [the manifest inheritance ADR](../design/adr/20261219T060100Z_manifest-inheritance-with-extends.md).
 
 ## Unsupported
 

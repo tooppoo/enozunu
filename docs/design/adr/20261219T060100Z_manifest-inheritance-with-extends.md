@@ -1,7 +1,7 @@
 # Inherit Manifests with Additive `extends` Composition
 
 - Status: Accepted
-- Created: 2026-12-19T12:00:00Z
+- Created: 2026-12-19T06:01:00Z
 
 ## Context
 

@@ -125,10 +125,13 @@ case "redeclaring an inherited skill fails before any write" {
       }
     }
     ```
+  # Inherited manifests are named by their canonical path, so the physical workspace path is captured.
+  $ pwd -P
+  let workspace <- stdout_line
   $ enozunu summon --project-root project
   assert {
     exit 1
-    stderr contains "error[duplicate-source-name]: skill source `review` is declared in both"
+    stderr contains &"error[duplicate-source-name]: skill source `review` is declared in both manifest `&{workspace}/shared/enozunu.kdl` and manifest `project/enozunu.kdl`"
     stderr contains "`extends` composes additively"
     not {
       file <"project/CLAUDE.md"> exists
@@ -154,10 +157,12 @@ case "selecting an inherited skill again fails even with a different when" {
       }
     }
     ```
+  $ pwd -P
+  let workspace <- stdout_line
   $ enozunu summon --project-root project
   assert {
     exit 1
-    stderr contains "selects skill `review`, which a manifest it extends already selects for `claude`"
+    stderr contains &"in manifest `project/enozunu.kdl`: `consumer.claude` selects skill `review`, which manifest `&{workspace}/shared/enozunu.kdl`, a manifest it extends, already selects for `claude`"
     not {
       file <"project/CLAUDE.md"> exists
     }

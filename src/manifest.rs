@@ -465,6 +465,8 @@ fn compose_collecting(
         codex: None,
     };
     let mut consumer_declared = false;
+    // The layer that first selected each (target, kind, name), so a repeated selection names the manifest it repeats.
+    let mut selected_in: Vec<(TargetAi, &str, String, LayerId)> = Vec::new();
 
     for layer in layers {
         let scope = LayerScope {
@@ -488,7 +490,34 @@ fn compose_collecting(
                 continue;
             };
             let slot = consumer.slot(ai);
-            validate_target_layer(&provider, ai, &target, slot.as_ref(), &scope, diags);
+            let selector = |kind: &str, name: &str| {
+                selected_in
+                    .iter()
+                    .find(|(a, k, n, _)| *a == ai && *k == kind && n == name)
+                    .map(|(.., id)| describe(*id))
+            };
+            validate_target_layer(
+                &provider,
+                ai,
+                &target,
+                slot.as_ref(),
+                &selector,
+                &scope,
+                diags,
+            );
+            let selections = target
+                .use_skills
+                .iter()
+                .map(|u| ("skill", &u.name))
+                .chain(target.use_agents.iter().map(|a| ("agent", a)));
+            for (kind, name) in selections {
+                if !selected_in
+                    .iter()
+                    .any(|(a, k, n, _)| *a == ai && *k == kind && n == name)
+                {
+                    selected_in.push((ai, kind, name.clone(), layer.id));
+                }
+            }
             merge_target(slot, target);
         }
     }
@@ -574,6 +603,7 @@ fn validate_target_layer(
     ai: TargetAi,
     layer: &TargetConsumer,
     inherited: Option<&TargetConsumer>,
+    selected_by: &dyn Fn(&str, &str) -> Option<String>,
     scope: &LayerScope,
     diags: &mut Vec<Diagnostic>,
 ) {
@@ -586,8 +616,6 @@ fn validate_target_layer(
     };
     let inherited_skill =
         |name: &str| inherited.is_some_and(|c| c.use_skills.iter().any(|u| u.name == name));
-    let inherited_agent =
-        |name: &str| inherited.is_some_and(|c| c.use_agents.iter().any(|a| a == name));
 
     let mut repeated = std::collections::BTreeSet::new();
     for usage in &layer.use_skills {
@@ -599,8 +627,10 @@ fn validate_target_layer(
                     "{prefix}`consumer.{target}` `use-skills` references `{name}`, which is not declared under `provider.skills`{declared_scope}"
                 ),
             ));
-        } else if inherited_skill(name) && repeated.insert(name) {
-            diags.push(repeated_selection(prefix, target, "skill", name));
+        } else if let Some(base) = selected_by("skill", name)
+            && repeated.insert(name)
+        {
+            diags.push(repeated_selection(prefix, target, "skill", name, &base));
         }
     }
     for (name, operations) in &layer.skill_overrides {
@@ -631,8 +661,10 @@ fn validate_target_layer(
                     "{prefix}`consumer.{target}` `use-agents` references `{name}`, which is not declared under `provider.agents`{declared_scope}"
                 ),
             ));
-        } else if inherited_agent(name) && repeated.insert(name) {
-            diags.push(repeated_selection(prefix, target, "agent", name));
+        } else if let Some(base) = selected_by("agent", name)
+            && repeated.insert(name)
+        {
+            diags.push(repeated_selection(prefix, target, "agent", name, &base));
         }
     }
 
@@ -651,11 +683,17 @@ fn validate_target_layer(
 }
 
 /// A selection repeated across layers: inside one manifest a repeat is a valid no-op (issue #60), but across manifests it would be a second claim on the same target path, so composition rejects it — with or without `when`.
-fn repeated_selection(prefix: &str, target: &str, kind: &str, name: &str) -> Diagnostic {
+fn repeated_selection(
+    prefix: &str,
+    target: &str,
+    kind: &str,
+    name: &str,
+    base: &str,
+) -> Diagnostic {
     Diagnostic::new(
         DiagnosticCode::ManifestShape,
         format!(
-            "{prefix}`consumer.{target}` selects {kind} `{name}`, which a manifest it extends already selects for `{target}`; `extends` composes additively, so a selection cannot be repeated across manifests"
+            "{prefix}`consumer.{target}` selects {kind} `{name}`, which {base}, a manifest it extends, already selects for `{target}`; `extends` composes additively, so a selection cannot be repeated across manifests"
         ),
     )
 }
@@ -4311,17 +4349,21 @@ enozunu config-version=1 {
 enozunu config-version=1 {
   provider {
     skills { skill "a" { local { path "skills/a" } } }
+    agents { agent "x" { local { path "agents/x.md" } } }
     instructions { claude { local { path "CLAUDE.base.md" } } }
   }
-  consumer { claude { use-skills "a" } }
+  consumer { claude { use-skills "a"; use-agents "x" } }
 }
 "#,
-            r#"enozunu config-version=1 { consumer { claude { use-skills "a" { when "again" } } } }"#,
+            // The middle layer selects nothing, so only the deepest layer may be named.
+            r#"enozunu config-version=1 { provider { agents { agent "y" { local { path "agents/y.md" } } } } }"#,
+            r#"enozunu config-version=1 { consumer { claude { use-skills "a" { when "again" }; use-agents "x" } } }"#,
         ]);
         assert_eq!(
             messages(result),
             [
-                "in layer 0: `consumer.claude` selects skill `a`, which a manifest it extends already selects for `claude`; `extends` composes additively, so a selection cannot be repeated across manifests"
+                "in layer 0: `consumer.claude` selects skill `a`, which layer 2, a manifest it extends, already selects for `claude`; `extends` composes additively, so a selection cannot be repeated across manifests",
+                "in layer 0: `consumer.claude` selects agent `x`, which layer 2, a manifest it extends, already selects for `claude`; `extends` composes additively, so a selection cannot be repeated across manifests",
             ]
         );
     }

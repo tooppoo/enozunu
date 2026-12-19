@@ -11,6 +11,7 @@ use std::path::Path;
 use serde::Serialize;
 
 use crate::diagnostics::{Diagnostic, DiagnosticCode};
+use crate::skill_override::Operation;
 
 pub const PROVENANCE_REL_PATH: &str = ".enozunu/provenance.json";
 
@@ -27,6 +28,15 @@ pub struct ProvenanceEntry {
     pub source: ProvenanceSource,
     pub target_ai: String,
     pub target_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub overrides: Option<AppliedFrontmatter>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AppliedFrontmatter {
+    pub file: &'static str,
+    pub format: &'static str,
+    pub operations: Vec<Operation>,
 }
 
 /// The declared Git selector, recorded as one tagged shape for branch, tag, and revision sources.
@@ -109,6 +119,7 @@ mod tests {
                     },
                     target_ai: "claude".to_owned(),
                     target_path: ".claude/skills/demo".to_owned(),
+                    overrides: None,
                 },
                 ProvenanceEntry {
                     source_name: "local-demo".to_owned(),
@@ -119,6 +130,7 @@ mod tests {
                     },
                     target_ai: "claude".to_owned(),
                     target_path: ".claude/skills/local-demo".to_owned(),
+                    overrides: None,
                 },
             ],
         }

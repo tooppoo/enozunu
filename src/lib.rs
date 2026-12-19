@@ -15,6 +15,7 @@ pub(crate) mod manifest_edit;
 pub mod materialize;
 pub mod plan;
 pub mod provenance;
+pub mod skill_override;
 pub mod use_skill;
 
 use std::collections::{HashMap, HashSet};
@@ -173,7 +174,9 @@ pub fn run_materialize(
                 // Instructions are rendered here, inside the check phase: the source read, UTF-8 decode, and composition all complete before the first target write, so a failing instruction leaves Skills, agents, and other targets untouched.
                 if entry.kind == ArtifactKind::Instruction {
                     match render_instruction(entry, &c.source_abs, &manifest) {
-                        Ok(content) => c.rendered = Some(content),
+                        Ok(content) => {
+                            c.rendered = Some(materialize::RenderedContent::Instruction(content))
+                        }
                         Err(d) => {
                             diags.push(d);
                             continue;
@@ -204,13 +207,26 @@ pub fn run_materialize(
     let mut results = Vec::new();
     let mut provenance_entries = Vec::new();
     for (entry, origin, checked) in checked {
-        materialize::execute(&checked).map_err(|d| vec![d])?;
+        materialize::execute(&checked).map_err(|diag| {
+            vec![if entry.skill_overrides.is_empty() {
+                diag
+            } else {
+                materialize::override_diagnostic(entry, diag)
+            }]
+        })?;
         provenance_entries.push(ProvenanceEntry {
             source_name: entry.source_name.clone(),
             kind: entry.kind.as_str().to_owned(),
             source: provenance_source(&entry.reference, &origin),
             target_ai: entry.target_ai.as_str().to_owned(),
             target_path: entry.target_rel_path.clone(),
+            overrides: (!entry.skill_overrides.is_empty()).then(|| {
+                provenance::AppliedFrontmatter {
+                    file: skill_override::FILE,
+                    format: "frontmatter",
+                    operations: entry.skill_overrides.clone(),
+                }
+            }),
         });
         results.push(MaterializedEntry {
             source_name: entry.source_name.clone(),

@@ -1,0 +1,118 @@
+document file {
+  title "Consumer Skill frontmatter overrides"
+}
+
+before_each {
+  write <"source/SKILL.md"> ```
+    ---
+    name: demo
+    description: Original description
+    disable-model-invocation: true
+    model: opus
+    ---
+    # Original body
+    ```
+  write <"source/helper.txt"> "unchanged\n"
+  write <"enozunu.kdl"> ```
+    enozunu config-version=1 {
+      provider {
+        skills {
+          skill "demo" { local { path "source" } }
+        }
+      }
+      consumer {
+        claude {
+          use-skills "demo" "demo"
+          override-skill "demo" {
+            frontmatter "SKILL.md" {
+              set "disable-model-invocation" #false { expect #true; }
+              set "description" "Consumer description" { expect "Original description"; }
+              remove "model" { expect "opus"; }
+              set "extra" "false" { expect-absent; }
+            }
+          }
+        }
+        codex { use-same-skills "claude" }
+      }
+    }
+    ```
+}
+
+case "summon applies frontmatter overrides only to the declaring consumer and reproduces frozen output" {
+  $ enozunu validate
+  assert { exit 0 }
+  $ cp source/SKILL.md original.md
+  assert { exit 0 }
+  $ enozunu summon
+  assert {
+    exit 0
+    file <".claude/skills/demo/SKILL.md"> text_equals ```
+      ---
+      name: demo
+      description: Consumer description
+      disable-model-invocation: false
+      extra: 'false'
+      ---
+      # Original body
+      ```
+    file <".agents/skills/demo/SKILL.md"> contents_equals <"original.md">
+    file <"source/SKILL.md"> contents_equals <"original.md">
+    file <".claude/skills/demo/helper.txt"> contents_equals <"source/helper.txt">
+    file <".agents/skills/demo/helper.txt"> contents_equals <"source/helper.txt">
+    file <".enozunu/provenance.json"> contains "\"operation\": \"remove\""
+    file <".enozunu/provenance.json"> contains "\"value\": false"
+    file <".enozunu/provenance.json"> contains "\"type\": \"absent\""
+  }
+  $ cp .claude/skills/demo/SKILL.md generated.md && cp .enozunu/provenance.json provenance-before.json && cp enozunu.lock.json lock-before.json
+  assert { exit 0 }
+  $ enozunu summon --frozen
+  assert {
+    exit 0
+    file <".claude/skills/demo/SKILL.md"> contents_equals <"generated.md">
+    file <".enozunu/provenance.json"> contents_equals <"provenance-before.json">
+    file <"enozunu.lock.json"> contents_equals <"lock-before.json">
+    file <"source/SKILL.md"> contents_equals <"original.md">
+  }
+}
+
+case "an upstream value change or ambiguous YAML fails before replacing any existing generated output" {
+  $ enozunu summon
+  assert { exit 0 }
+  $ cp .claude/skills/demo/SKILL.md claude-before.md && cp .agents/skills/demo/SKILL.md codex-before.md && cp .enozunu/provenance.json provenance-before.json && cp enozunu.lock.json lock-before.json
+  assert { exit 0 }
+  $ sed -i 's/disable-model-invocation: true/disable-model-invocation: false/' source/SKILL.md
+  assert { exit 0 }
+  $ enozunu summon --frozen
+  assert {
+    exit 1
+    stderr contains "consumer.claude"
+    stderr contains "SKILL.md"
+    stderr contains "source expectation"
+    file <".claude/skills/demo/SKILL.md"> contents_equals <"claude-before.md">
+    file <".agents/skills/demo/SKILL.md"> contents_equals <"codex-before.md">
+    file <".enozunu/provenance.json"> contents_equals <"provenance-before.json">
+    file <"enozunu.lock.json"> contents_equals <"lock-before.json">
+  }
+  $ printf '%s\n' '---' 'flag: true' 'flag: false' '---' > source/SKILL.md
+  assert { exit 0 }
+  $ enozunu summon
+  assert {
+    exit 1
+    stderr contains "invalid YAML"
+    file <".claude/skills/demo/SKILL.md"> contents_equals <"claude-before.md">
+    file <".agents/skills/demo/SKILL.md"> contents_equals <"codex-before.md">
+    file <".enozunu/provenance.json"> contents_equals <"provenance-before.json">
+    file <"enozunu.lock.json"> contents_equals <"lock-before.json">
+  }
+}
+
+case "validate rejects an override for a Skill outside the effective selection" {
+  $ sed -i '/use-skills "demo" "demo"/d' enozunu.kdl
+  assert { exit 0 }
+  $ enozunu validate
+  assert {
+    exit 1
+    stderr contains "consumer.claude"
+    stderr contains "not selected"
+  }
+}

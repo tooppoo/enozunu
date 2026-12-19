@@ -701,3 +701,347 @@ fn add_skill_declares_a_new_skill_in_the_root_manifest_only() {
     assert!(root.contains("skill \"local\""), "{root}");
     assert!(root.contains("path \"skills/local\""), "{root}");
 }
+
+// ─── extends.git ────────────────────────────────────────────────────────────
+
+fn git(dir: &std::path::Path, args: &[&str]) -> String {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", "test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
+        .output()
+        .expect("failed to run git");
+    assert!(output.status.success(), "git {args:?} failed: {output:?}");
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+/// Counts every resolution request while delegating to the real command-line resolver.
+struct Counting {
+    inner: enozunu::git::CommandGitResolver,
+    requests: std::cell::RefCell<Vec<GitResolutionRequest>>,
+}
+
+impl GitResolver for Counting {
+    fn resolve(&self, request: &GitResolutionRequest) -> Result<ResolvedSource, GitError> {
+        self.requests.borrow_mut().push(request.clone());
+        self.inner.resolve(request)
+    }
+}
+
+impl Workspace {
+    /// Creates `config-repo` holding a shared manifest whose provider declares a Skill and a Claude instruction through `local` paths inside the repository.
+    fn config_repo(&self, base_doc: &str) -> String {
+        self.skill("config-repo/skills/review");
+        self.write("config-repo/CLAUDE.base.md", base_doc);
+        self.write(
+            "config-repo/enozunu.kdl",
+            r#"
+enozunu config-version=1 {
+  provider {
+    skills { skill "review" { local { path "skills/review" } } }
+    instructions { claude { local { path "CLAUDE.base.md" } } }
+  }
+}
+"#,
+        );
+        let repo = self.dir.join("config-repo");
+        git(&repo, &["init", "--quiet", "--initial-branch", "main"]);
+        self.commit("config-repo", "initial");
+        format!("file://{}", repo.display())
+    }
+
+    fn commit(&self, repo: &str, message: &str) -> String {
+        let repo = self.dir.join(repo);
+        git(&repo, &["add", "--all"]);
+        git(&repo, &["commit", "--quiet", "-m", message]);
+        git(&repo, &["rev-parse", "HEAD"])
+    }
+
+    fn counting(&self) -> Counting {
+        Counting {
+            inner: enozunu::git::CommandGitResolver::new(self.dir.join("cache")),
+            requests: std::cell::RefCell::new(Vec::new()),
+        }
+    }
+
+    fn summon_with(
+        &self,
+        resolver: &dyn GitResolver,
+        mode: LockMode,
+    ) -> Result<MaterializeOutcome, Vec<Diagnostic>> {
+        let project = self.project();
+        enozunu::run_materialize(&project.join("enozunu.kdl"), &project, resolver, mode)
+    }
+
+    fn lock(&self) -> serde_json::Value {
+        serde_json::from_str(&self.read("project/enozunu.lock.json")).unwrap()
+    }
+}
+
+fn extends_git_manifest(url: &str, selector: &str) -> String {
+    format!(
+        r#"
+enozunu config-version=1 {{
+  extends {{
+    git {{
+      url "{url}"
+      {selector}
+      path "enozunu.kdl"
+    }}
+  }}
+  consumer {{ claude {{ use-skills "review" {{ when "reviewing" }} }} }}
+}}
+"#
+    )
+}
+
+#[test]
+fn a_git_branch_manifest_is_locked_followed_by_update_and_enforced_by_frozen() {
+    let ws = Workspace::new();
+    let url = ws.config_repo("# Base OLD\n");
+    let first = git(&ws.dir.join("config-repo"), &["rev-parse", "HEAD"]);
+    ws.write(
+        "project/enozunu.kdl",
+        &extends_git_manifest(&url, r#"branch "main""#),
+    );
+    let resolver = ws.counting();
+
+    // Frozen mode refuses to resolve the mutable manifest selector without a lock, before any write.
+    let diag = only(ws.summon_with(&resolver, LockMode::Frozen).unwrap_err());
+    assert_eq!(diag.code, DiagnosticCode::LockOutOfDate);
+    assert!(!ws.exists("project/CLAUDE.md"));
+    assert!(
+        resolver.requests.borrow().is_empty(),
+        "frozen mode resolved without a lock"
+    );
+
+    // A normal run resolves the branch, materializes the inherited sources from the checkout, and locks the manifest source.
+    ws.summon_with(&resolver, LockMode::Locked).unwrap();
+    assert!(ws.read("project/CLAUDE.md").contains("# Base OLD"));
+    assert!(ws.exists("project/.claude/skills/review/SKILL.md"));
+    let lock = ws.lock();
+    assert_eq!(lock["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(lock["entries"][0]["url"], url.as_str());
+    assert_eq!(lock["entries"][0]["selector"]["value"], "main");
+    assert_eq!(lock["entries"][0]["resolved_revision"], first.as_str());
+
+    // The branch moves; the default run stays on the locked commit.
+    ws.write("config-repo/CLAUDE.base.md", "# Base NEW\n");
+    let second = ws.commit("config-repo", "new base");
+    ws.summon_with(&resolver, LockMode::Locked).unwrap();
+    assert!(ws.read("project/CLAUDE.md").contains("# Base OLD"));
+
+    // Frozen mode succeeds from the lock without rewriting it.
+    let outcome = ws.summon_with(&resolver, LockMode::Frozen).unwrap();
+    assert_eq!(outcome.lock, enozunu::LockOutcome::NotWritten);
+    assert!(ws.read("project/CLAUDE.md").contains("# Base OLD"));
+
+    // `--update` re-resolves the manifest source and records the new commit.
+    let outcome = ws.summon_with(&resolver, LockMode::Update).unwrap();
+    assert_eq!(outcome.lock, enozunu::LockOutcome::Updated);
+    assert!(ws.read("project/CLAUDE.md").contains("# Base NEW"));
+    assert_eq!(
+        ws.lock()["entries"][0]["resolved_revision"],
+        second.as_str()
+    );
+}
+
+#[test]
+fn frozen_mode_names_the_chain_that_discovered_an_unlocked_nested_manifest() {
+    let ws = Workspace::new();
+    let url = ws.config_repo("# Base\n");
+    // A local middle manifest discovers the Git manifest only once it is read.
+    ws.write(
+        "shared/enozunu.kdl",
+        &format!(
+            r#"enozunu config-version=1 {{ extends {{ git {{ url "{url}"; branch "main"; path "enozunu.kdl" }} }} }}"#
+        ),
+    );
+    ws.write(
+        "project/enozunu.kdl",
+        r#"
+enozunu config-version=1 {
+  extends { local { path "../shared/enozunu.kdl" } }
+  consumer { claude { use-skills "review" } }
+}
+"#,
+    );
+    // An empty lock exists, so the failure is the missing entry, not the missing file.
+    ws.write(
+        "project/enozunu.lock.json",
+        "{\n  \"version\": 1,\n  \"entries\": []\n}\n",
+    );
+
+    let diag = only(
+        ws.summon_with(&ws.counting(), LockMode::Frozen)
+            .unwrap_err(),
+    );
+
+    assert_eq!(diag.code, DiagnosticCode::LockOutOfDate);
+    assert!(
+        diag.message.contains("(extends chain: `"),
+        "{}",
+        diag.message
+    );
+    assert!(
+        diag.message
+            .contains("shared/enozunu.kdl`): cannot materialize with --frozen: `extends` source"),
+        "{}",
+        diag.message
+    );
+    assert!(!ws.exists("project/.claude"));
+}
+
+#[test]
+fn a_selector_shared_by_a_manifest_and_a_skill_resolves_once_and_locks_once() {
+    let ws = Workspace::new();
+    let url = ws.config_repo("# Base\n");
+    ws.write(
+        "project/enozunu.kdl",
+        &format!(
+            r#"
+enozunu config-version=1 {{
+  extends {{ git {{ url "{url}"; branch "main"; path "enozunu.kdl" }} }}
+  provider {{
+    skills {{ skill "direct" {{ git {{ url "{url}"; branch "main"; path "skills/review" }} }} }}
+  }}
+  consumer {{ claude {{ use-skills "review" "direct" }} }}
+}}
+"#
+        ),
+    );
+    let resolver = ws.counting();
+
+    ws.summon_with(&resolver, LockMode::Locked).unwrap();
+
+    assert_eq!(resolver.requests.borrow().len(), 1);
+    assert_eq!(ws.lock()["entries"].as_array().unwrap().len(), 1);
+    assert!(ws.exists("project/.claude/skills/direct/SKILL.md"));
+}
+
+#[test]
+fn an_exact_revision_manifest_creates_no_lock_entry() {
+    let ws = Workspace::new();
+    let url = ws.config_repo("# Base\n");
+    let revision = git(&ws.dir.join("config-repo"), &["rev-parse", "HEAD"]);
+    ws.write(
+        "project/enozunu.kdl",
+        &extends_git_manifest(&url, &format!(r#"revision "{revision}""#)),
+    );
+
+    ws.summon_with(&ws.counting(), LockMode::Locked).unwrap();
+
+    assert!(ws.lock()["entries"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn update_prunes_a_manifest_source_that_left_the_chain() {
+    let ws = Workspace::new();
+    let url = ws.config_repo("# Base\n");
+    ws.write(
+        "project/enozunu.kdl",
+        &extends_git_manifest(&url, r#"tag "v1""#),
+    );
+    git(&ws.dir.join("config-repo"), &["tag", "v1"]);
+    let resolver = ws.counting();
+    ws.summon_with(&resolver, LockMode::Locked).unwrap();
+    assert_eq!(ws.lock()["entries"][0]["selector"]["type"], "tag");
+
+    // The project switches to a local copy of the shared manifest.
+    write_shared_base(&ws);
+    ws.write(
+        "project/enozunu.kdl",
+        r#"
+enozunu config-version=1 {
+  extends { local { path "../shared/enozunu.kdl" } }
+  consumer { claude { use-skills "review" } }
+}
+"#,
+    );
+    ws.summon_with(&resolver, LockMode::Update).unwrap();
+
+    assert!(ws.lock()["entries"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn local_references_in_a_remote_manifest_stay_inside_its_content() {
+    // The resolver exports a checkout beside its own `repo` directory, so `../repo/...` names a real file just outside the exported content: only containment can reject it.
+    for (case, manifest) in [
+        (
+            "skill",
+            r#"enozunu config-version=1 { provider { skills { skill "review" { local { path "../repo/skills/review" } } } } }"#,
+        ),
+        (
+            "extends",
+            r#"enozunu config-version=1 { extends { local { path "../repo/enozunu.kdl" } } }"#,
+        ),
+    ] {
+        let ws = Workspace::new();
+        let url = ws.config_repo("# Base\n");
+        ws.write("config-repo/enozunu.kdl", manifest);
+        ws.commit("config-repo", "escape");
+        ws.write(
+            "project/enozunu.kdl",
+            &format!(
+                r#"
+enozunu config-version=1 {{
+  extends {{ git {{ url "{url}"; branch "main"; path "enozunu.kdl" }} }}
+  consumer {{ claude {{}} }}
+}}
+"#
+            ),
+        );
+        if case == "skill" {
+            // Select the escaping Skill so it is checked.
+            ws.write(
+                "project/enozunu.kdl",
+                &format!(
+                    r#"
+enozunu config-version=1 {{
+  extends {{ git {{ url "{url}"; branch "main"; path "enozunu.kdl" }} }}
+  consumer {{ claude {{ use-skills "review" }} }}
+}}
+"#
+                ),
+            );
+        }
+
+        let diags = ws
+            .summon_with(&ws.counting(), LockMode::Locked)
+            .unwrap_err();
+
+        assert!(
+            diags.iter().any(|d| d.code == DiagnosticCode::UnsafePath
+                && d.message
+                    .contains("escapes the content of the source that provides")),
+            "{case}: {diags:?}"
+        );
+        assert!(!ws.exists("project/.claude"), "{case}: wrote a target");
+    }
+}
+
+#[test]
+fn a_lock_file_beside_an_inherited_manifest_is_never_read() {
+    let ws = Workspace::new();
+    write_shared_base(&ws);
+    ws.write("shared/enozunu.lock.json", "not json");
+    ws.write(
+        "project/enozunu.kdl",
+        r#"
+enozunu config-version=1 {
+  extends { local { path "../shared/enozunu.kdl" } }
+  consumer { claude { use-skills "review" } }
+}
+"#,
+    );
+
+    ws.summon().unwrap();
+
+    assert!(ws.exists("project/enozunu.lock.json"));
+}

@@ -121,10 +121,10 @@ pub(crate) fn lock_path_for(manifest_path: &Path) -> PathBuf {
 }
 
 /// The lock file as this run's resolution input.
-struct LockInput {
-    exists: bool,
+pub(crate) struct LockInput {
+    pub(crate) exists: bool,
     /// Recorded revisions to resolve from; empty in `Update` mode, which re-resolves everything.
-    locked: HashMap<(String, GitSelector), CommitSha>,
+    pub(crate) locked: HashMap<(String, GitSelector), CommitSha>,
 }
 
 /// Resolves every remote source of one run — manifest sources and artifact sources alike — at most once per identity, under the run's lock mode.
@@ -133,8 +133,8 @@ struct LockInput {
 /// The lock file is read on first need: a standalone manifest reads it after planning, exactly as before inheritance existed, while a chain reads it before fetching its first remote manifest.
 pub(crate) struct Session<'a> {
     git: &'a dyn GitResolver,
-    lock_mode: LockMode,
-    lock_path: PathBuf,
+    pub(crate) lock_mode: LockMode,
+    pub(crate) lock_path: PathBuf,
     lock: Option<LockInput>,
     git_sources: HashMap<(String, GitSelector), ResolvedSource>,
     gist_sources: HashMap<(String, String), ResolvedSource>,
@@ -155,7 +155,7 @@ impl<'a> Session<'a> {
     /// Reads the lock file once.
     ///
     /// A corrupt or unsupported lock file fails every mode, including `Update`: silently rebuilding over a record the user may have meant to keep would destroy the pinned revisions it held.
-    fn lock(&mut self) -> Result<&LockInput, Diagnostic> {
+    pub(crate) fn lock(&mut self) -> Result<&LockInput, Diagnostic> {
         if self.lock.is_none() {
             let record = lock::read(&self.lock_path)?;
             let locked = match self.lock_mode {
@@ -178,7 +178,7 @@ impl<'a> Session<'a> {
     /// The selector — kind and value — is part of the key, so a branch whose name looks like a commit id never shares a resolution with a revision of the same text, and a branch never shares one with a tag of the same name.
     ///
     /// A locked hit swaps the request selector for the recorded revision while the result stays keyed by the declared selector, so callers and provenance keep addressing sources by what the manifest says. Resolving through the revision path also re-verifies that the materialized commit equals the recorded one, so a locked revision is checked, not trusted.
-    fn resolve_git(
+    pub(crate) fn resolve_git(
         &mut self,
         url: &str,
         selector: &GitSelector,
@@ -417,8 +417,8 @@ fn manifest_overlap_diagnostics(
     };
     let mut diags = Vec::new();
     for layer in chain.deepest_first() {
-        let resolved_path = match &layer.origin {
-            extends::ManifestOrigin::Local { resolved_path, .. } => resolved_path,
+        let extends::ManifestOrigin::Local { resolved_path, .. } = &layer.origin else {
+            continue;
         };
         for target_rel_path in target_rel_paths {
             let target =

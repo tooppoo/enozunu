@@ -578,3 +578,31 @@ fn rejects_a_gist_file_symlink_that_escapes_the_checkout() {
     // The escaped source must survive the rejected run untouched.
     assert_eq!(fs::read_to_string(&outside).unwrap(), "# outside\n");
 }
+
+#[test]
+fn gist_skill_overrides_follow_the_same_rules_without_changing_the_export() {
+    let original = "---\nname: demo\nflag: true\nmodel: opus\n---\nbody\n";
+    let (_c, content) = content_with(&[("SKILL.md", original), ("helper.txt", "support\n")]);
+    let (_p, root) = project_with(&["demo"], &[]);
+    let manifest_path = root.join("enozunu.kdl");
+    let manifest = fs::read_to_string(&manifest_path).unwrap().replace("use-skills \"demo\"", r#"use-skills "demo"
+        override-skill "demo" { frontmatter "SKILL.md" { set "flag" #false { expect #true; }; remove "model"; } }"#);
+    fs::write(&manifest_path, manifest).unwrap();
+    let transport = FakeTransport::ok(content.clone());
+    run_materialize(&manifest_path, &root, &transport, LockMode::Locked).unwrap();
+    assert_eq!(
+        fs::read_to_string(root.join(".claude/skills/demo/SKILL.md")).unwrap(),
+        "---\nname: demo\nflag: false\n---\nbody\n"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join(".claude/skills/demo/helper.txt")).unwrap(),
+        "support\n"
+    );
+    assert_eq!(
+        fs::read_to_string(content.join("SKILL.md")).unwrap(),
+        original
+    );
+    let entry = &provenance(&root)["entries"][0];
+    assert_eq!(entry["source"]["type"], "gist");
+    assert_eq!(entry["overrides"]["operations"][0]["value"], false);
+}

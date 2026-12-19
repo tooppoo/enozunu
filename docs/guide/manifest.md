@@ -401,6 +401,40 @@ The blockless and block forms mix freely and aggregate in declaration order, per
 
 A target may reuse another target's Skill selections instead of repeating them, and likewise its agent selections; see [`use-same-skills` and `use-same-agents`](#use-same-skills-and-use-same-agents).
 
+### Skill Frontmatter Overrides
+
+`override-skill` declares a consumer-specific change to a selected Skill's root `SKILL.md`. For example, Claude can enable automatic invocation and customize its description while Codex reuses the same Skill selection with the provider's original frontmatter.
+
+```kdl
+consumer {
+  claude {
+    use-skills "tdd"
+    override-skill "tdd" {
+      frontmatter "SKILL.md" {
+        set "disable-model-invocation" #false { expect #true; }
+        set "description" "Test-driven development workflow."
+        remove "model" { expect "opus"; }
+        set "project-label" "example" { expect-absent; }
+      }
+    }
+  }
+  codex {
+    use-same-skills "claude"
+  }
+}
+```
+
+- Declare `override-skill` directly inside `consumer.claude` or `consumer.codex`, with one Skill ID in that consumer's effective selection.
+- The supported file is exactly `frontmatter "SKILL.md"` at the Skill root. Every block requires at least one operation.
+- `set` adds or replaces a nonempty string key at the top level. Values are KDL strings or booleans (`#true`, `#false`). `remove` deletes an existing key, including a null-valued key.
+- An operation may carry one condition. `expect <value>` checks the original value and its type, and `expect-absent` requires the key to be missing. An absent key differs from a null value. Failed conditions stop summon before targets are replaced.
+- Each key may be changed once per consumer and Skill, even across repeated `override-skill` or `frontmatter` blocks. Repeated selections still produce one materialization, and `use-same-skills` only reuses selections and their `when` rules.
+- The Skill must have UTF-8 YAML frontmatter delimited by lines consisting of `---`, starting on the first line of the file. The YAML root must be a mapping (including `{}`). Malformed YAML, duplicate keys and top-level merge keys are errors.
+
+Enozunu preserves the YAML values of unspecified fields and the bytes of the Skill body and sibling files. The frontmatter is serialized deterministically with LF line endings, so formatting and comments may change. Git, Gist and local sources use the same rules. Skills without overrides are copied verbatim.
+
+`validate` checks declaration syntax, conflicts and effective selections. `summon` checks the resolved source's frontmatter and conditions before writing targets. The target AI interprets the native settings, and `use-skills` and `when` have no implicit effect on those settings. See [the frontmatter overrides ADR](../design/adr/20261219T022000Z_consumer-skill-frontmatter-overrides.md).
+
 ### Agents
 
 `use-agents` selects agent sources by name. Each referenced name must exist under `provider.agents`.
@@ -581,6 +615,9 @@ v0.0.x should reject:
 - `use-skills` nodes declaring properties, and blockless `use-skills` without a Skill name
 - `use-skills` blocks that do not name exactly one Skill or declare no `when`
 - unknown nodes inside a `use-skills` block
+- overrides for unselected Skills, unsupported override files or operations, repeated keys, and unsupported value or expectation types
+- repeated consumer or target blocks containing Skill overrides
+- missing, malformed, ambiguous, or non-mapping frontmatter on a Skill with an override, and failed source expectations
 - `when` values that are empty, carry surrounding whitespace, span multiple lines, or declare properties or children
 - `when` rules whose target has no declared instruction source
 - instruction base documents that are not valid UTF-8

@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use crate::diagnostics::{Diagnostic, DiagnosticCode};
 use crate::manifest::{GistArtifactSelector, SourceReference};
 use crate::plan::{ArtifactKind, PlannedMaterialization};
+use crate::skill_override;
 
 /// A materialization whose source shape and path containment are already verified.
 ///
@@ -19,10 +20,35 @@ pub struct CheckedMaterialization {
     pub source_abs: PathBuf,
     pub target_abs: PathBuf,
     pub kind: ArtifactKind,
-    /// Pre-rendered file content for instruction artifacts; `None` materializes the source verbatim.
-    ///
-    /// The pipeline renders instructions during the check phase — before the first target write — so a decode or render failure cannot leave any target half-updated.
-    pub rendered: Option<String>,
+    /// Content prepared before any target writes. `None` copies the source verbatim.
+    pub rendered: Option<RenderedContent>,
+}
+
+#[derive(Debug, Clone)]
+pub enum RenderedContent {
+    Instruction(String),
+    SkillFrontmatter(Vec<u8>),
+}
+
+pub(crate) fn override_diagnostic(
+    entry: &PlannedMaterialization,
+    reason: Diagnostic,
+) -> Diagnostic {
+    let operations = entry
+        .skill_overrides
+        .iter()
+        .map(|op| op.describe())
+        .collect::<Vec<_>>()
+        .join(", ");
+    Diagnostic::new(
+        reason.code,
+        format!(
+            "consumer.{}: skill `{}` SKILL.md ({operations}): {}",
+            entry.target_ai.as_str(),
+            entry.source_name,
+            reason.message
+        ),
+    )
 }
 
 /// Verifies the source artifact for `entry` without touching the target.
@@ -35,7 +61,24 @@ pub fn check(
     project_root: &Path,
     planned_target_rel_paths: &[String],
 ) -> Result<CheckedMaterialization, Diagnostic> {
-    let checked = check_source(entry, source_base, project_root, planned_target_rel_paths)?;
+    let mut checked = check_source(entry, source_base, project_root, planned_target_rel_paths)
+        .map_err(|diag| {
+            if entry.skill_overrides.is_empty() {
+                diag
+            } else {
+                override_diagnostic(entry, diag)
+            }
+        })?;
+    if !entry.skill_overrides.is_empty() {
+        let rendered = (|| {
+            let source =
+                fs::read(checked.source_abs.join(skill_override::FILE)).map_err(io_diag)?;
+            skill_override::apply(&source, &entry.skill_overrides)
+                .map_err(|reason| Diagnostic::new(DiagnosticCode::ArtifactShape, reason))
+        })()
+        .map_err(|diag| override_diagnostic(entry, diag))?;
+        checked.rendered = Some(RenderedContent::SkillFrontmatter(rendered));
+    }
 
     // A root instruction file replaces an existing regular file or symlink under its declared ownership, but never a directory: deleting a directory tree to place a generated file exceeds that ownership, so summon fails instead.
     if entry.kind == ArtifactKind::Instruction
@@ -435,6 +478,28 @@ fn check_artifact_shape(
 pub fn execute(checked: &CheckedMaterialization) -> Result<(), Diagnostic> {
     let target = &checked.target_abs;
 
+    if let Some(RenderedContent::SkillFrontmatter(content)) = &checked.rendered {
+        // Prepare the entire directory beside the target before replacing any
+        // existing output, so a failed copy or override write preserves it.
+        let parent = target.parent().expect("Skill target has a parent");
+        fs::create_dir_all(parent).map_err(io_diag)?;
+        let temporary = tempfile::tempdir_in(parent).map_err(io_diag)?;
+        let staged = temporary.path().join("skill");
+        copy_dir(&checked.source_abs, &staged)?;
+        let skill_file = staged.join(skill_override::FILE);
+        let permissions = skill_file
+            .symlink_metadata()
+            .map_err(io_diag)?
+            .permissions();
+        fs::remove_file(&skill_file).map_err(io_diag)?;
+        fs::write(&skill_file, content).map_err(io_diag)?;
+        fs::set_permissions(&skill_file, permissions).map_err(io_diag)?;
+        if target.symlink_metadata().is_ok() {
+            remove_any(target)?;
+        }
+        return fs::rename(&staged, target).map_err(io_diag);
+    }
+
     if target.symlink_metadata().is_ok() {
         remove_any(target)?;
     }
@@ -442,7 +507,7 @@ pub fn execute(checked: &CheckedMaterialization) -> Result<(), Diagnostic> {
         fs::create_dir_all(parent).map_err(io_diag)?;
     }
 
-    if let Some(content) = &checked.rendered {
+    if let Some(RenderedContent::Instruction(content)) = &checked.rendered {
         fs::write(target, content).map_err(io_diag)
     } else if checked.kind.is_file_shaped() {
         fs::copy(&checked.source_abs, target).map_err(io_diag)?;
@@ -532,6 +597,7 @@ mod tests {
             },
             target_ai: TargetAi::Claude,
             target_rel_path: target_rel_path(kind),
+            skill_overrides: Vec::new(),
         }
     }
 
@@ -544,6 +610,7 @@ mod tests {
             },
             target_ai: TargetAi::Claude,
             target_rel_path: target_rel_path(kind),
+            skill_overrides: Vec::new(),
         }
     }
 
@@ -558,6 +625,7 @@ mod tests {
             },
             target_ai: TargetAi::Claude,
             target_rel_path: target_rel_path(kind),
+            skill_overrides: Vec::new(),
         }
     }
 
@@ -658,7 +726,7 @@ mod tests {
 
         let entry = planned_local(ArtifactKind::Instruction, "base.md");
         let mut checked = check_single(&entry, tmp.path(), tmp.path()).unwrap();
-        checked.rendered = Some("generated\n".to_owned());
+        checked.rendered = Some(RenderedContent::Instruction("generated\n".to_owned()));
         execute(&checked).unwrap();
 
         assert_eq!(
@@ -679,7 +747,7 @@ mod tests {
 
         let entry = planned_local(ArtifactKind::Instruction, "base.md");
         let mut checked = check_single(&entry, tmp.path(), tmp.path()).unwrap();
-        checked.rendered = Some("generated\n".to_owned());
+        checked.rendered = Some(RenderedContent::Instruction("generated\n".to_owned()));
         execute(&checked).unwrap();
 
         let target = tmp.path().join("CLAUDE.md");
@@ -709,7 +777,7 @@ mod tests {
 
         let entry = planned(ArtifactKind::Instruction, "base.md");
         let mut checked = check_single(&entry, &checkout, &project).unwrap();
-        checked.rendered = Some("generated\n".to_owned());
+        checked.rendered = Some(RenderedContent::Instruction("generated\n".to_owned()));
         execute(&checked).unwrap();
 
         let target = project.join("CLAUDE.md");
@@ -1175,7 +1243,7 @@ mod tests {
             },
         );
         let mut checked = check_single(&entry, &content_root, &project).unwrap();
-        checked.rendered = Some("generated\n".to_owned());
+        checked.rendered = Some(RenderedContent::Instruction("generated\n".to_owned()));
         execute(&checked).unwrap();
 
         let target = project.join("CLAUDE.md");

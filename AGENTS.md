@@ -40,7 +40,7 @@
 - When requirements or consequential design decisions need clarification or stress-testing, always use the `grilling` skill.
 - When reviewing or changing files in a git-kura-managed repository, always use the `git-kura` skill.
 - When designing, modifying, or reviewing CLI interfaces, always use the `cli-design` skill.
-- When encountering noteworthy behavior while using designated CLI tools, always use the `cli-feedback` skill.
+- When encountering useful or problematic behavior while using another Skill, or completing a task in which another Skill was used, always use the `cli-feedback` skill.
 - When verifying behavior governed by invariants, general properties, or stateful operation sequences, always use the `property-based-testing` skill.
 - When designing, implementing, reviewing, or diagnosing reportage scenarios and evidence, always use the `reportage` skill.
 - When designing, implementing, or refactoring software, always use the `principle-laziness-protocol` skill.

@@ -44,7 +44,7 @@
           "value": "main"
         },
         "path": "common/skills/cli-design",
-        "resolved_revision": "6ed10ed464d2fbfdbb0212c6ef99bee540fb8810"
+        "resolved_revision": "4bf922b3f4aa2d885864b3be2652e0e97b12e60e"
       },
       "target_ai": "claude",
       "target_path": ".claude/skills/cli-design"
@@ -60,7 +60,7 @@
           "value": "main"
         },
         "path": "common/skills/cli-feedback",
-        "resolved_revision": "6ed10ed464d2fbfdbb0212c6ef99bee540fb8810"
+        "resolved_revision": "4bf922b3f4aa2d885864b3be2652e0e97b12e60e"
       },
       "target_ai": "claude",
       "target_path": ".claude/skills/cli-feedback"
@@ -76,7 +76,7 @@
           "value": "main"
         },
         "path": "common/skills/property-based-testing",
-        "resolved_revision": "6ed10ed464d2fbfdbb0212c6ef99bee540fb8810"
+        "resolved_revision": "4bf922b3f4aa2d885864b3be2652e0e97b12e60e"
       },
       "target_ai": "claude",
       "target_path": ".claude/skills/property-based-testing"
@@ -92,7 +92,7 @@
           "value": "main"
         },
         "path": "common/skills/reportage",
-        "resolved_revision": "6ed10ed464d2fbfdbb0212c6ef99bee540fb8810"
+        "resolved_revision": "4bf922b3f4aa2d885864b3be2652e0e97b12e60e"
       },
       "target_ai": "claude",
       "target_path": ".claude/skills/reportage"
@@ -108,10 +108,24 @@
           "value": "main"
         },
         "path": "pstack/skills/principle-laziness-protocol",
-        "resolved_revision": "2fe20ae5594afb9531310e2757d2b9b07d931124"
+        "resolved_revision": "37a77f767cd0a409a746e00bff005f6a9166d218"
       },
       "target_ai": "claude",
-      "target_path": ".claude/skills/principle-laziness-protocol"
+      "target_path": ".claude/skills/principle-laziness-protocol",
+      "overrides": {
+        "file": "SKILL.md",
+        "format": "frontmatter",
+        "operations": [
+          {
+            "key": "disable-model-invocation",
+            "operation": "remove",
+            "expect": {
+              "type": "value",
+              "value": true
+            }
+          }
+        ]
+      }
     },
     {
       "source_name": "principle-subtract-before-you-add",
@@ -124,10 +138,24 @@
           "value": "main"
         },
         "path": "pstack/skills/principle-subtract-before-you-add",
-        "resolved_revision": "2fe20ae5594afb9531310e2757d2b9b07d931124"
+        "resolved_revision": "37a77f767cd0a409a746e00bff005f6a9166d218"
       },
       "target_ai": "claude",
-      "target_path": ".claude/skills/principle-subtract-before-you-add"
+      "target_path": ".claude/skills/principle-subtract-before-you-add",
+      "overrides": {
+        "file": "SKILL.md",
+        "format": "frontmatter",
+        "operations": [
+          {
+            "key": "disable-model-invocation",
+            "operation": "remove",
+            "expect": {
+              "type": "value",
+              "value": true
+            }
+          }
+        ]
+      }
     },
     {
       "source_name": "principle-encode-lessons-in-structure",
@@ -140,10 +168,24 @@
           "value": "main"
         },
         "path": "pstack/skills/principle-encode-lessons-in-structure",
-        "resolved_revision": "2fe20ae5594afb9531310e2757d2b9b07d931124"
+        "resolved_revision": "37a77f767cd0a409a746e00bff005f6a9166d218"
       },
       "target_ai": "claude",
-      "target_path": ".claude/skills/principle-encode-lessons-in-structure"
+      "target_path": ".claude/skills/principle-encode-lessons-in-structure",
+      "overrides": {
+        "file": "SKILL.md",
+        "format": "frontmatter",
+        "operations": [
+          {
+            "key": "disable-model-invocation",
+            "operation": "remove",
+            "expect": {
+              "type": "value",
+              "value": true
+            }
+          }
+        ]
+      }
     },
     {
       "source_name": "principle-test-behavior-not-implementation",
@@ -156,10 +198,24 @@
           "value": "main"
         },
         "path": "pstack/skills/principle-test-behavior-not-implementation",
-        "resolved_revision": "2fe20ae5594afb9531310e2757d2b9b07d931124"
+        "resolved_revision": "37a77f767cd0a409a746e00bff005f6a9166d218"
       },
       "target_ai": "claude",
-      "target_path": ".claude/skills/principle-test-behavior-not-implementation"
+      "target_path": ".claude/skills/principle-test-behavior-not-implementation",
+      "overrides": {
+        "file": "SKILL.md",
+        "format": "frontmatter",
+        "operations": [
+          {
+            "key": "disable-model-invocation",
+            "operation": "remove",
+            "expect": {
+              "type": "value",
+              "value": true
+            }
+          }
+        ]
+      }
     },
     {
       "source_name": "principle-sequence-verifiable-units",
@@ -172,10 +228,24 @@
           "value": "main"
         },
         "path": "pstack/skills/principle-sequence-verifiable-units",
-        "resolved_revision": "2fe20ae5594afb9531310e2757d2b9b07d931124"
+        "resolved_revision": "37a77f767cd0a409a746e00bff005f6a9166d218"
       },
       "target_ai": "claude",
-      "target_path": ".claude/skills/principle-sequence-verifiable-units"
+      "target_path": ".claude/skills/principle-sequence-verifiable-units",
+      "overrides": {
+        "file": "SKILL.md",
+        "format": "frontmatter",
+        "operations": [
+          {
+            "key": "disable-model-invocation",
+            "operation": "remove",
+            "expect": {
+              "type": "value",
+              "value": true
+            }
+          }
+        ]
+      }
     },
     {
       "source_name": "principle-prove-it-works",
@@ -188,10 +258,24 @@
           "value": "main"
         },
         "path": "pstack/skills/principle-prove-it-works",
-        "resolved_revision": "2fe20ae5594afb9531310e2757d2b9b07d931124"
+        "resolved_revision": "37a77f767cd0a409a746e00bff005f6a9166d218"
       },
       "target_ai": "claude",
-      "target_path": ".claude/skills/principle-prove-it-works"
+      "target_path": ".claude/skills/principle-prove-it-works",
+      "overrides": {
+        "file": "SKILL.md",
+        "format": "frontmatter",
+        "operations": [
+          {
+            "key": "disable-model-invocation",
+            "operation": "remove",
+            "expect": {
+              "type": "value",
+              "value": true
+            }
+          }
+        ]
+      }
     },
     {
       "source_name": "principle-model-the-domain",
@@ -204,10 +288,24 @@
           "value": "main"
         },
         "path": "pstack/skills/principle-model-the-domain",
-        "resolved_revision": "2fe20ae5594afb9531310e2757d2b9b07d931124"
+        "resolved_revision": "37a77f767cd0a409a746e00bff005f6a9166d218"
       },
       "target_ai": "claude",
-      "target_path": ".claude/skills/principle-model-the-domain"
+      "target_path": ".claude/skills/principle-model-the-domain",
+      "overrides": {
+        "file": "SKILL.md",
+        "format": "frontmatter",
+        "operations": [
+          {
+            "key": "disable-model-invocation",
+            "operation": "remove",
+            "expect": {
+              "type": "value",
+              "value": true
+            }
+          }
+        ]
+      }
     },
     {
       "source_name": "principle-type-system-discipline",
@@ -220,10 +318,24 @@
           "value": "main"
         },
         "path": "pstack/skills/principle-type-system-discipline",
-        "resolved_revision": "2fe20ae5594afb9531310e2757d2b9b07d931124"
+        "resolved_revision": "37a77f767cd0a409a746e00bff005f6a9166d218"
       },
       "target_ai": "claude",
-      "target_path": ".claude/skills/principle-type-system-discipline"
+      "target_path": ".claude/skills/principle-type-system-discipline",
+      "overrides": {
+        "file": "SKILL.md",
+        "format": "frontmatter",
+        "operations": [
+          {
+            "key": "disable-model-invocation",
+            "operation": "remove",
+            "expect": {
+              "type": "value",
+              "value": true
+            }
+          }
+        ]
+      }
     },
     {
       "source_name": "claude",
@@ -236,7 +348,7 @@
           "value": "main"
         },
         "path": "instructions/base.md",
-        "resolved_revision": "6ed10ed464d2fbfdbb0212c6ef99bee540fb8810"
+        "resolved_revision": "4bf922b3f4aa2d885864b3be2652e0e97b12e60e"
       },
       "target_ai": "claude",
       "target_path": "CLAUDE.md"
@@ -284,7 +396,7 @@
           "value": "main"
         },
         "path": "common/skills/cli-design",
-        "resolved_revision": "6ed10ed464d2fbfdbb0212c6ef99bee540fb8810"
+        "resolved_revision": "4bf922b3f4aa2d885864b3be2652e0e97b12e60e"
       },
       "target_ai": "codex",
       "target_path": ".agents/skills/cli-design"
@@ -300,7 +412,7 @@
           "value": "main"
         },
         "path": "common/skills/cli-feedback",
-        "resolved_revision": "6ed10ed464d2fbfdbb0212c6ef99bee540fb8810"
+        "resolved_revision": "4bf922b3f4aa2d885864b3be2652e0e97b12e60e"
       },
       "target_ai": "codex",
       "target_path": ".agents/skills/cli-feedback"
@@ -316,7 +428,7 @@
           "value": "main"
         },
         "path": "common/skills/property-based-testing",
-        "resolved_revision": "6ed10ed464d2fbfdbb0212c6ef99bee540fb8810"
+        "resolved_revision": "4bf922b3f4aa2d885864b3be2652e0e97b12e60e"
       },
       "target_ai": "codex",
       "target_path": ".agents/skills/property-based-testing"
@@ -332,7 +444,7 @@
           "value": "main"
         },
         "path": "common/skills/reportage",
-        "resolved_revision": "6ed10ed464d2fbfdbb0212c6ef99bee540fb8810"
+        "resolved_revision": "4bf922b3f4aa2d885864b3be2652e0e97b12e60e"
       },
       "target_ai": "codex",
       "target_path": ".agents/skills/reportage"
@@ -348,7 +460,7 @@
           "value": "main"
         },
         "path": "pstack/skills/principle-laziness-protocol",
-        "resolved_revision": "2fe20ae5594afb9531310e2757d2b9b07d931124"
+        "resolved_revision": "37a77f767cd0a409a746e00bff005f6a9166d218"
       },
       "target_ai": "codex",
       "target_path": ".agents/skills/principle-laziness-protocol"
@@ -364,7 +476,7 @@
           "value": "main"
         },
         "path": "pstack/skills/principle-subtract-before-you-add",
-        "resolved_revision": "2fe20ae5594afb9531310e2757d2b9b07d931124"
+        "resolved_revision": "37a77f767cd0a409a746e00bff005f6a9166d218"
       },
       "target_ai": "codex",
       "target_path": ".agents/skills/principle-subtract-before-you-add"
@@ -380,7 +492,7 @@
           "value": "main"
         },
         "path": "pstack/skills/principle-encode-lessons-in-structure",
-        "resolved_revision": "2fe20ae5594afb9531310e2757d2b9b07d931124"
+        "resolved_revision": "37a77f767cd0a409a746e00bff005f6a9166d218"
       },
       "target_ai": "codex",
       "target_path": ".agents/skills/principle-encode-lessons-in-structure"
@@ -396,7 +508,7 @@
           "value": "main"
         },
         "path": "pstack/skills/principle-test-behavior-not-implementation",
-        "resolved_revision": "2fe20ae5594afb9531310e2757d2b9b07d931124"
+        "resolved_revision": "37a77f767cd0a409a746e00bff005f6a9166d218"
       },
       "target_ai": "codex",
       "target_path": ".agents/skills/principle-test-behavior-not-implementation"
@@ -412,7 +524,7 @@
           "value": "main"
         },
         "path": "pstack/skills/principle-sequence-verifiable-units",
-        "resolved_revision": "2fe20ae5594afb9531310e2757d2b9b07d931124"
+        "resolved_revision": "37a77f767cd0a409a746e00bff005f6a9166d218"
       },
       "target_ai": "codex",
       "target_path": ".agents/skills/principle-sequence-verifiable-units"
@@ -428,7 +540,7 @@
           "value": "main"
         },
         "path": "pstack/skills/principle-prove-it-works",
-        "resolved_revision": "2fe20ae5594afb9531310e2757d2b9b07d931124"
+        "resolved_revision": "37a77f767cd0a409a746e00bff005f6a9166d218"
       },
       "target_ai": "codex",
       "target_path": ".agents/skills/principle-prove-it-works"
@@ -444,7 +556,7 @@
           "value": "main"
         },
         "path": "pstack/skills/principle-model-the-domain",
-        "resolved_revision": "2fe20ae5594afb9531310e2757d2b9b07d931124"
+        "resolved_revision": "37a77f767cd0a409a746e00bff005f6a9166d218"
       },
       "target_ai": "codex",
       "target_path": ".agents/skills/principle-model-the-domain"
@@ -460,7 +572,7 @@
           "value": "main"
         },
         "path": "pstack/skills/principle-type-system-discipline",
-        "resolved_revision": "2fe20ae5594afb9531310e2757d2b9b07d931124"
+        "resolved_revision": "37a77f767cd0a409a746e00bff005f6a9166d218"
       },
       "target_ai": "codex",
       "target_path": ".agents/skills/principle-type-system-discipline"
@@ -476,7 +588,7 @@
           "value": "main"
         },
         "path": "instructions/base.md",
-        "resolved_revision": "6ed10ed464d2fbfdbb0212c6ef99bee540fb8810"
+        "resolved_revision": "4bf922b3f4aa2d885864b3be2652e0e97b12e60e"
       },
       "target_ai": "codex",
       "target_path": "AGENTS.md"

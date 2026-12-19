@@ -7,7 +7,7 @@
         "type": "branch",
         "value": "main"
       },
-      "resolved_revision": "2fe20ae5594afb9531310e2757d2b9b07d931124"
+      "resolved_revision": "37a77f767cd0a409a746e00bff005f6a9166d218"
     },
     {
       "url": "https://github.com/mattpocock/skills",
@@ -23,7 +23,7 @@
         "type": "branch",
         "value": "main"
       },
-      "resolved_revision": "6ed10ed464d2fbfdbb0212c6ef99bee540fb8810"
+      "resolved_revision": "4bf922b3f4aa2d885864b3be2652e0e97b12e60e"
     },
     {
       "url": "https://github.com/tooppoo/git-kura",

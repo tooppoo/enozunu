@@ -44,11 +44,44 @@ pub struct Manifest {
     pub consumer: Consumer,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Provider {
     pub skills: Vec<SourceDecl>,
     pub agents: Vec<SourceDecl>,
     pub instructions: InstructionsDecl,
+}
+
+/// Which manifest of an `extends` chain declared a value, counted in `extends` edges from the root manifest.
+///
+/// The root manifest — the one a command was invoked on — is `LayerId::ROOT`, the manifest it extends is one edge further, and so on. Counting from the root lets a layer be numbered when it is parsed, before the rest of the chain has been discovered.
+/// A manifest without `extends` is a chain of one layer, so every declaration in it is `LayerId::ROOT`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct LayerId(usize);
+
+impl LayerId {
+    pub const ROOT: LayerId = LayerId(0);
+
+    /// The layer one `extends` edge further from the root.
+    pub fn parent(self) -> LayerId {
+        LayerId(self.0 + 1)
+    }
+
+    /// The number of `extends` edges between this layer and the root manifest.
+    pub fn depth(self) -> usize {
+        self.0
+    }
+}
+
+/// One manifest of an `extends` chain, parsed and checked on its own before composition.
+///
+/// A layer may be a fragment: `provider` and `consumer` are both optional here, because only the composed effective manifest has to be complete. Layer-local rules — KDL syntax, `config-version`, block shape, duplicates inside one manifest, and `use-same-*` references, which resolve within the declaring manifest — are already enforced; cross-layer rules are enforced by `compose`.
+/// Where the layer was read from is tracked by the resolution layer, which owns filesystem and network access; this type carries only the `LayerId` its declarations are stamped with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestLayer {
+    pub id: LayerId,
+    pub provider: Provider,
+    /// `None` when the layer declares no `consumer` block; the effective manifest still needs one from some layer.
+    pub consumer: Option<Consumer>,
 }
 
 /// Per-target base document sources for generated root instruction files.
@@ -57,23 +90,39 @@ pub struct Provider {
 /// A declared source without a corresponding `consumer` target is valid and simply stays unused, matching unselected Skill and agent sources.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct InstructionsDecl {
-    pub claude: Option<SourceReference>,
-    pub codex: Option<SourceReference>,
+    pub claude: Option<InstructionSource>,
+    pub codex: Option<InstructionSource>,
 }
 
 impl InstructionsDecl {
-    pub fn get(&self, ai: TargetAi) -> Option<&SourceReference> {
+    pub fn get(&self, ai: TargetAi) -> Option<&InstructionSource> {
         match ai {
             TargetAi::Claude => self.claude.as_ref(),
             TargetAi::Codex => self.codex.as_ref(),
         }
     }
+
+    fn slot(&mut self, ai: TargetAi) -> &mut Option<InstructionSource> {
+        match ai {
+            TargetAi::Claude => &mut self.claude,
+            TargetAi::Codex => &mut self.codex,
+        }
+    }
+}
+
+/// One target's effective instruction base document source and the manifest layer that declared it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstructionSource {
+    pub reference: SourceReference,
+    pub declared_in: LayerId,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceDecl {
     pub name: String,
     pub reference: SourceReference,
+    /// The manifest layer that introduced the declaration, which is also the layer its `local` paths resolve from.
+    pub declared_in: LayerId,
 }
 
 /// How a Gist source selects its artifact inside the resolved revision.
@@ -159,6 +208,13 @@ pub struct Consumer {
 }
 
 impl Consumer {
+    fn slot(&mut self, ai: TargetAi) -> &mut Option<TargetConsumer> {
+        match ai {
+            TargetAi::Claude => &mut self.claude,
+            TargetAi::Codex => &mut self.codex,
+        }
+    }
+
     /// Iterates the declared targets, pairing each with its `TargetAi`, in a fixed order.
     ///
     /// Planning and reference validation walk every target through this one accessor, so neither has to special-case which targets exist.
@@ -172,10 +228,46 @@ impl Consumer {
     }
 }
 
-/// Parses and validates manifest text.
+/// Parses and validates the text of a manifest that stands alone.
 ///
 /// Validation collects evidence rather than failing fast: a single run reports as many user-fixable errors as possible.
+/// A standalone manifest is a chain of one layer, so this is `parse_layer` followed by `compose` over that one layer.
 pub fn parse(text: &str) -> Result<Manifest, Vec<Diagnostic>> {
+    let mut diags = Vec::new();
+    let layer = parse_layer_collecting(text, LayerId::ROOT, &mut diags)?;
+    let manifest = compose_collecting(
+        vec![layer],
+        &|_| unreachable!("a single-layer composition names no layer"),
+        &mut diags,
+    );
+    if diags.is_empty() {
+        Ok(manifest)
+    } else {
+        Err(diags)
+    }
+}
+
+/// Parses one manifest of an `extends` chain as a layer, stamping its declarations with `id`.
+///
+/// Only layer-local rules apply here; a fragment without `provider` or `consumer` is accepted.
+pub fn parse_layer(text: &str, id: LayerId) -> Result<ManifestLayer, Vec<Diagnostic>> {
+    let mut diags = Vec::new();
+    let layer = parse_layer_collecting(text, id, &mut diags)?;
+    if diags.is_empty() {
+        Ok(layer)
+    } else {
+        Err(diags)
+    }
+}
+
+/// Parses a layer, appending every layer-local error to `diags`.
+///
+/// Returns `Err` only when no layer can be built at all (invalid KDL or a wrong root node); otherwise the best-effort layer is returned alongside the collected errors, so a standalone parse can still report reference errors in the same run.
+fn parse_layer_collecting(
+    text: &str,
+    id: LayerId,
+    diags: &mut Vec<Diagnostic>,
+) -> Result<ManifestLayer, Vec<Diagnostic>> {
     let doc: KdlDocument = text.parse().map_err(|e: kdl::KdlError| {
         vec![Diagnostic::new(
             DiagnosticCode::ManifestSyntax,
@@ -183,22 +275,20 @@ pub fn parse(text: &str) -> Result<Manifest, Vec<Diagnostic>> {
         )]
     })?;
 
-    let mut diags = Vec::new();
-
     let root = match single_node(&doc, "enozunu") {
         Ok(node) => node,
         Err(d) => return Err(vec![d]),
     };
 
-    check_config_version(root, &mut diags);
+    check_config_version(root, diags);
 
     let children = root.children();
     let provider = children
         .and_then(|c| c.get("provider"))
-        .map(|n| parse_provider(n, &mut diags));
+        .map(|n| parse_provider(n, id, diags));
     let consumer = children
         .and_then(|c| c.get("consumer"))
-        .map(|n| parse_consumer(n, &mut diags));
+        .map(|n| parse_consumer(n, diags));
 
     // Historically repeated consumer blocks were ignored after the first.
     // An override in any such block must not silently disappear.
@@ -238,32 +328,254 @@ pub fn parse(text: &str) -> Result<Manifest, Vec<Diagnostic>> {
         }
     }
 
-    let provider = provider.unwrap_or(Provider {
-        skills: Vec::new(),
-        agents: Vec::new(),
-        instructions: InstructionsDecl::default(),
-    });
-    let consumer = match consumer {
-        Some(c) => c,
-        None => {
-            diags.push(Diagnostic::new(
-                DiagnosticCode::ManifestShape,
-                "manifest must declare a `consumer` block",
-            ));
-            Consumer {
-                claude: None,
-                codex: None,
-            }
-        }
-    };
+    Ok(ManifestLayer {
+        id,
+        provider: provider.unwrap_or_default(),
+        consumer,
+    })
+}
 
-    let manifest = Manifest { provider, consumer };
-    validate_references(&manifest, &mut diags);
-
+/// Composes manifest layers, ordered from the deepest base to the root, into the effective manifest.
+///
+/// Composition is additive only: provider declarations and consumer selections concatenate from base to derived, and nothing can be overridden, removed, or redeclared — a repeated merge key is an error even when the content is identical.
+/// References are validated per layer against what that layer and its bases declare, never against the final composition, so a base can never depend on a manifest that extends it.
+/// `describe` names a layer in diagnostics; it is only consulted for a chain of more than one layer.
+pub fn compose(
+    layers: Vec<ManifestLayer>,
+    describe: &dyn Fn(LayerId) -> String,
+) -> Result<Manifest, Vec<Diagnostic>> {
+    let mut diags = Vec::new();
+    let manifest = compose_collecting(layers, describe, &mut diags);
     if diags.is_empty() {
         Ok(manifest)
     } else {
         Err(diags)
+    }
+}
+
+fn compose_collecting(
+    layers: Vec<ManifestLayer>,
+    describe: &dyn Fn(LayerId) -> String,
+    diags: &mut Vec<Diagnostic>,
+) -> Manifest {
+    // A standalone manifest reports exactly as before inheritance existed: no layer prefix and no inheritance wording.
+    let chain = layers.len() > 1;
+    let mut provider = Provider::default();
+    let mut consumer = Consumer {
+        claude: None,
+        codex: None,
+    };
+    let mut consumer_declared = false;
+
+    for layer in layers {
+        let scope = LayerScope {
+            prefix: if chain {
+                format!("in {}: ", describe(layer.id))
+            } else {
+                String::new()
+            },
+            chain,
+        };
+        merge_provider(&mut provider, layer.provider, describe, diags);
+        let Some(layer_consumer) = layer.consumer else {
+            continue;
+        };
+        consumer_declared = true;
+        for (ai, target) in [
+            (TargetAi::Claude, layer_consumer.claude),
+            (TargetAi::Codex, layer_consumer.codex),
+        ] {
+            let Some(target) = target else {
+                continue;
+            };
+            let slot = consumer.slot(ai);
+            validate_target_layer(&provider, ai, &target, slot.as_ref(), &scope, diags);
+            merge_target(slot, target);
+        }
+    }
+
+    if !consumer_declared {
+        diags.push(Diagnostic::new(
+            DiagnosticCode::ManifestShape,
+            if chain {
+                "no manifest in the `extends` chain declares a `consumer` block; the effective manifest must declare one"
+            } else {
+                "manifest must declare a `consumer` block"
+            },
+        ));
+    }
+
+    Manifest { provider, consumer }
+}
+
+/// How diagnostics for one layer's consumer are worded.
+struct LayerScope {
+    /// Names the layer in a chain; empty for a standalone manifest.
+    prefix: String,
+    chain: bool,
+}
+
+/// Appends one layer's provider declarations, rejecting any merge key an earlier layer already declared.
+///
+/// The merge key is the artifact kind plus its identity: the source name for Skills and agents, the target AI for instruction sources.
+fn merge_provider(
+    provider: &mut Provider,
+    layer: Provider,
+    describe: &dyn Fn(LayerId) -> String,
+    diags: &mut Vec<Diagnostic>,
+) {
+    for (kind, pool, decls) in [
+        ("skill", &mut provider.skills, layer.skills),
+        ("agent", &mut provider.agents, layer.agents),
+    ] {
+        for decl in decls {
+            // Duplicates inside one layer never reach here (the layer parser rejects them), so a hit is always a redeclaration across layers.
+            if let Some(existing) = pool.iter().find(|d| d.name == decl.name) {
+                diags.push(redeclared(
+                    &format!("{kind} source `{}`", decl.name),
+                    describe(existing.declared_in),
+                    describe(decl.declared_in),
+                ));
+            } else {
+                pool.push(decl);
+            }
+        }
+    }
+    let mut layer_instructions = layer.instructions;
+    for ai in [TargetAi::Claude, TargetAi::Codex] {
+        let Some(source) = layer_instructions.slot(ai).take() else {
+            continue;
+        };
+        let slot = provider.instructions.slot(ai);
+        match slot {
+            Some(existing) => diags.push(redeclared(
+                &format!("`provider.instructions.{}`", ai.as_str()),
+                describe(existing.declared_in),
+                describe(source.declared_in),
+            )),
+            None => *slot = Some(source),
+        }
+    }
+}
+
+fn redeclared(what: &str, base: String, derived: String) -> Diagnostic {
+    Diagnostic::new(
+        DiagnosticCode::DuplicateSourceName,
+        format!(
+            "{what} is declared in both {base} and {derived}; `extends` composes additively, so an inherited declaration cannot be redeclared or overridden"
+        ),
+    )
+}
+
+/// Validates one layer's selections for one target against the providers declared up to and including that layer.
+///
+/// `inherited` is the target's composition of all earlier layers. For a standalone manifest it is `None`, and the checks reduce to the single-manifest reference rules.
+fn validate_target_layer(
+    provider: &Provider,
+    ai: TargetAi,
+    layer: &TargetConsumer,
+    inherited: Option<&TargetConsumer>,
+    scope: &LayerScope,
+    diags: &mut Vec<Diagnostic>,
+) {
+    let target = ai.as_str();
+    let prefix = &scope.prefix;
+    let declared_scope = if scope.chain {
+        " in this manifest or a manifest it extends"
+    } else {
+        ""
+    };
+    let inherited_skill =
+        |name: &str| inherited.is_some_and(|c| c.use_skills.iter().any(|u| u.name == name));
+    let inherited_agent =
+        |name: &str| inherited.is_some_and(|c| c.use_agents.iter().any(|a| a == name));
+
+    let mut repeated = std::collections::BTreeSet::new();
+    for usage in &layer.use_skills {
+        let name = &usage.name;
+        if !provider.skills.iter().any(|s| &s.name == name) {
+            diags.push(Diagnostic::new(
+                DiagnosticCode::UnknownSourceReference,
+                format!(
+                    "{prefix}`consumer.{target}` `use-skills` references `{name}`, which is not declared under `provider.skills`{declared_scope}"
+                ),
+            ));
+        } else if inherited_skill(name) && repeated.insert(name) {
+            diags.push(repeated_selection(prefix, target, "skill", name));
+        }
+    }
+    for (name, operations) in &layer.skill_overrides {
+        if !layer.use_skills.iter().any(|usage| &usage.name == name) && !inherited_skill(name) {
+            let operations = operations
+                .iter()
+                .map(Operation::describe)
+                .collect::<Vec<_>>()
+                .join(", ");
+            diags.push(Diagnostic::new(DiagnosticCode::ManifestShape,
+                format!("{prefix}consumer.{target}: skill `{name}` SKILL.md ({operations}) is not selected by this consumer")));
+            continue;
+        }
+        let earlier = inherited.and_then(|c| c.skill_overrides.get(name));
+        for operation in operations {
+            if earlier.is_some_and(|ops| ops.iter().any(|previous| previous.key == operation.key)) {
+                diags.push(Diagnostic::new(DiagnosticCode::ManifestShape,
+                    format!("{prefix}consumer.{target}: skill `{name}` SKILL.md {} conflicts with an operation on the same key in a manifest it extends", operation.describe())));
+            }
+        }
+    }
+    let mut repeated = std::collections::BTreeSet::new();
+    for name in &layer.use_agents {
+        if !provider.agents.iter().any(|s| &s.name == name) {
+            diags.push(Diagnostic::new(
+                DiagnosticCode::UnknownSourceReference,
+                format!(
+                    "{prefix}`consumer.{target}` `use-agents` references `{name}`, which is not declared under `provider.agents`{declared_scope}"
+                ),
+            ));
+        } else if inherited_agent(name) && repeated.insert(name) {
+            diags.push(repeated_selection(prefix, target, "agent", name));
+        }
+    }
+
+    // A `when` rule only exists in the generated instruction file, so annotating a selection without the target's base document source would accept syntax the pipeline then ignores.
+    // Only instruction sources declared up to this layer count, so a base's `when` can never depend on an instruction source a descendant adds.
+    if layer.use_skills.iter().any(|u| !u.whens.is_empty())
+        && provider.instructions.get(ai).is_none()
+    {
+        diags.push(Diagnostic::new(
+            DiagnosticCode::ManifestShape,
+            format!(
+                "{prefix}`consumer.{target}` declares `when` usage rules, but `provider.instructions.{target}` is not declared{declared_scope}"
+            ),
+        ));
+    }
+}
+
+/// A selection repeated across layers: inside one manifest a repeat is a valid no-op (issue #60), but across manifests it would be a second claim on the same target path, so composition rejects it — with or without `when`.
+fn repeated_selection(prefix: &str, target: &str, kind: &str, name: &str) -> Diagnostic {
+    Diagnostic::new(
+        DiagnosticCode::ManifestShape,
+        format!(
+            "{prefix}`consumer.{target}` selects {kind} `{name}`, which a manifest it extends already selects for `{target}`; `extends` composes additively, so a selection cannot be repeated across manifests"
+        ),
+    )
+}
+
+/// Appends one layer's target selections after the earlier layers', preserving order and every `when`.
+fn merge_target(slot: &mut Option<TargetConsumer>, layer: TargetConsumer) {
+    match slot {
+        None => *slot = Some(layer),
+        Some(composed) => {
+            composed.use_skills.extend(layer.use_skills);
+            composed.use_agents.extend(layer.use_agents);
+            for (name, operations) in layer.skill_overrides {
+                composed
+                    .skill_overrides
+                    .entry(name)
+                    .or_default()
+                    .extend(operations);
+            }
+        }
     }
 }
 
@@ -292,7 +604,7 @@ fn check_config_version(root: &KdlNode, diags: &mut Vec<Diagnostic>) {
     }
 }
 
-fn parse_provider(node: &KdlNode, diags: &mut Vec<Diagnostic>) -> Provider {
+fn parse_provider(node: &KdlNode, layer: LayerId, diags: &mut Vec<Diagnostic>) -> Provider {
     let mut skills = Vec::new();
     let mut agents = Vec::new();
     let mut instructions = None;
@@ -300,8 +612,8 @@ fn parse_provider(node: &KdlNode, diags: &mut Vec<Diagnostic>) -> Provider {
     if let Some(children) = node.children() {
         for child in children.nodes() {
             match child.name().value() {
-                "skills" => skills = parse_source_decls(child, "skill", diags),
-                "agents" => agents = parse_source_decls(child, "agent", diags),
+                "skills" => skills = parse_source_decls(child, "skill", layer, diags),
+                "agents" => agents = parse_source_decls(child, "agent", layer, diags),
                 "instructions" => {
                     // A repeated block is a shape error rather than last-wins, so a manifest cannot silently generate from a different base document than the one it appears to declare.
                     if instructions.is_some() {
@@ -310,7 +622,7 @@ fn parse_provider(node: &KdlNode, diags: &mut Vec<Diagnostic>) -> Provider {
                             "`provider.instructions` is declared more than once",
                         ));
                     } else {
-                        instructions = Some(parse_instructions(child, diags));
+                        instructions = Some(parse_instructions(child, layer, diags));
                     }
                 }
                 other => diags.push(Diagnostic::new(
@@ -368,7 +680,11 @@ impl InstructionsParsed {
 /// Parses `provider.instructions`: at most one base document source per target AI, declared directly or reused from another target with `use-same-instruction`.
 ///
 /// The child node name doubles as the source's diagnostic and provenance identity (`instruction `claude``), because an instruction declaration has no user-defined name.
-fn parse_instructions(node: &KdlNode, diags: &mut Vec<Diagnostic>) -> InstructionsDecl {
+fn parse_instructions(
+    node: &KdlNode,
+    layer: LayerId,
+    diags: &mut Vec<Diagnostic>,
+) -> InstructionsDecl {
     let mut parsed = InstructionsParsed::default();
 
     if first_string_arg(node).is_some() {
@@ -420,15 +736,20 @@ fn parse_instructions(node: &KdlNode, diags: &mut Vec<Diagnostic>) -> Instructio
             } else if has_use_same_instruction(child) {
                 parse_instruction_use_same(child, target, target_ai, diags)
             } else {
-                parse_source_reference(child, "instruction", target, diags)
-                    .map(InstructionDeclParsed::Normal)
+                parse_source_reference(
+                    child,
+                    ReferenceShape::File,
+                    &format!("instruction `{target}`"),
+                    diags,
+                )
+                .map(InstructionDeclParsed::Normal)
             };
             // A parse failure records `Invalid` rather than absence, so the target still counts as declared for a later reference and duplicate check.
             *parsed.slot(target_ai) = Some(declaration.unwrap_or(InstructionDeclParsed::Invalid));
         }
     }
 
-    resolve_instructions(&parsed, diags)
+    resolve_instructions(&parsed, layer, diags)
 }
 
 fn has_use_same_instruction(node: &KdlNode) -> bool {
@@ -492,14 +813,24 @@ fn parse_instruction_use_same(
 /// A normal declaration keeps its own source. A `use-same-instruction` reference reuses the referenced target's *effective* source, resolved after the whole block is parsed so sibling order does not matter. A reference to an undeclared target is rejected; a reference chain is followed and only a cycle is rejected.
 fn resolve_instructions(
     parsed: &InstructionsParsed,
+    layer: LayerId,
     diags: &mut Vec<Diagnostic>,
 ) -> InstructionsDecl {
     let mut resolver = InstructionResolver {
         states: [SequenceState::Pending, SequenceState::Pending],
     };
+    // `use-same-instruction` resolves within this layer only, so a reused source is always declared by the same layer.
+    let mut source = |ai| {
+        resolver
+            .effective(ai, parsed, diags)
+            .map(|reference| InstructionSource {
+                reference,
+                declared_in: layer,
+            })
+    };
     InstructionsDecl {
-        claude: resolver.effective(TargetAi::Claude, parsed, diags),
-        codex: resolver.effective(TargetAi::Codex, parsed, diags),
+        claude: source(TargetAi::Claude),
+        codex: source(TargetAi::Codex),
     }
 }
 
@@ -576,7 +907,12 @@ impl InstructionResolver {
     }
 }
 
-fn parse_source_decls(node: &KdlNode, kind: &str, diags: &mut Vec<Diagnostic>) -> Vec<SourceDecl> {
+fn parse_source_decls(
+    node: &KdlNode,
+    kind: &str,
+    layer: LayerId,
+    diags: &mut Vec<Diagnostic>,
+) -> Vec<SourceDecl> {
     let mut decls: Vec<SourceDecl> = Vec::new();
 
     let Some(children) = node.children() else {
@@ -617,18 +953,41 @@ fn parse_source_decls(node: &KdlNode, kind: &str, diags: &mut Vec<Diagnostic>) -
             continue;
         }
 
-        if let Some(reference) = parse_source_reference(child, kind, &name, diags) {
-            decls.push(SourceDecl { name, reference });
+        let shape = if kind == "skill" {
+            ReferenceShape::Directory
+        } else {
+            ReferenceShape::File
+        };
+        if let Some(reference) =
+            parse_source_reference(child, shape, &format!("{kind} `{name}`"), diags)
+        {
+            decls.push(SourceDecl {
+                name,
+                reference,
+                declared_in: layer,
+            });
         }
     }
 
     decls
 }
 
+/// The artifact shape a source reference selects, which decides the Gist field contract.
+///
+/// One parser serves every reference context; the shape — not the context — is what changes the accepted fields: a directory-shaped reference (`provider.skills`) selects the pinned Gist root, and every file-shaped reference (`provider.agents`, `provider.instructions`, `extends`) selects one `file` inside it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReferenceShape {
+    Directory,
+    File,
+}
+
+/// Parses one declaration's `git` / `local` / `gist` source reference block.
+///
+/// `label` names the declaration in diagnostics (``skill `a` ``, ``instruction `claude` ``, `` `extends` ``), so every context reports in its own terms through the same validation.
 fn parse_source_reference(
     node: &KdlNode,
-    kind: &str,
-    name: &str,
+    shape: ReferenceShape,
+    label: &str,
     diags: &mut Vec<Diagnostic>,
 ) -> Option<SourceReference> {
     let mut git_blocks = Vec::new();
@@ -647,7 +1006,7 @@ fn parse_source_reference(
                     diags.push(Diagnostic::new(
                         DiagnosticCode::UnsupportedSourceReference,
                         format!(
-                            "{kind} `{name}` declares `{other}` outside a source reference block; declare it inside a `git` block"
+                            "{label} declares `{other}` outside a source reference block; declare it inside a `git` block"
                         ),
                     ));
                     ok = false;
@@ -656,7 +1015,7 @@ fn parse_source_reference(
                     diags.push(Diagnostic::new(
                         DiagnosticCode::UnsupportedSourceReference,
                         format!(
-                            "{kind} `{name}` uses unsupported source reference block `{other}`; supported blocks are `git`, `local`, and `gist`"
+                            "{label} uses unsupported source reference block `{other}`; supported blocks are `git`, `local`, and `gist`"
                         ),
                     ));
                     ok = false;
@@ -670,24 +1029,22 @@ fn parse_source_reference(
         diags.push(Diagnostic::new(
             DiagnosticCode::ManifestShape,
             format!(
-                "{kind} `{name}` must contain exactly one source reference block (`git`, `local`, or `gist`)"
+                "{label} must contain exactly one source reference block (`git`, `local`, or `gist`)"
             ),
         ));
         None
     } else if total > 1 {
         diags.push(Diagnostic::new(
             DiagnosticCode::ManifestShape,
-            format!(
-                "{kind} `{name}` declares {total} source reference blocks; exactly one is allowed"
-            ),
+            format!("{label} declares {total} source reference blocks; exactly one is allowed"),
         ));
         None
     } else if let [git] = git_blocks.as_slice() {
-        parse_git_reference(git, kind, name, diags)
+        parse_git_reference(git, label, diags)
     } else if let [local] = local_blocks.as_slice() {
-        parse_local_reference(local, kind, name, diags)
+        parse_local_reference(local, label, diags)
     } else if let [gist] = gist_blocks.as_slice() {
-        parse_gist_reference(gist, kind, name, diags)
+        parse_gist_reference(gist, shape, label, diags)
     } else {
         None
     };
@@ -697,17 +1054,14 @@ fn parse_source_reference(
 
 fn parse_git_reference(
     node: &KdlNode,
-    kind: &str,
-    name: &str,
+    label: &str,
     diags: &mut Vec<Diagnostic>,
 ) -> Option<SourceReference> {
     // A positional argument on `git` is the pre-block manifest form (`git "<url>"`), so point at the migration instead of reporting a missing `url`.
     if first_string_arg(node).is_some() {
         diags.push(Diagnostic::new(
             DiagnosticCode::ManifestShape,
-            format!(
-                "`git` block of {kind} `{name}` takes no argument; declare `url` inside the block"
-            ),
+            format!("`git` block of {label} takes no argument; declare `url` inside the block"),
         ));
         return None;
     }
@@ -738,7 +1092,7 @@ fn parse_git_reference(
                         diags.push(Diagnostic::new(
                             DiagnosticCode::ManifestShape,
                             format!(
-                                "`git` block of {kind} `{name}` declares `{field_name}` more than once"
+                                "`git` block of {label} declares `{field_name}` more than once"
                             ),
                         ));
                         ok = false;
@@ -749,7 +1103,7 @@ fn parse_git_reference(
                 (Some(_), None) => {
                     diags.push(Diagnostic::new(
                         DiagnosticCode::ManifestShape,
-                        format!("`{field_name}` of {kind} `{name}` must have a string value"),
+                        format!("`{field_name}` of {label} must have a string value"),
                     ));
                     ok = false;
                 }
@@ -757,7 +1111,7 @@ fn parse_git_reference(
                     diags.push(Diagnostic::new(
                         DiagnosticCode::UnsupportedSourceReference,
                         format!(
-                            "`git` block of {kind} `{name}` uses unsupported field `{field_name}`; it accepts url + path + exactly one of branch, tag, revision"
+                            "`git` block of {label} uses unsupported field `{field_name}`; it accepts url + path + exactly one of branch, tag, revision"
                         ),
                     ));
                     ok = false;
@@ -770,7 +1124,7 @@ fn parse_git_reference(
         if value.is_none() {
             diags.push(Diagnostic::new(
                 DiagnosticCode::ManifestShape,
-                format!("`git` block of {kind} `{name}` is missing required field `{field}`"),
+                format!("`git` block of {label} is missing required field `{field}`"),
             ));
             ok = false;
         }
@@ -800,7 +1154,7 @@ fn parse_git_reference(
         diags.push(Diagnostic::new(
             DiagnosticCode::ManifestShape,
             format!(
-                "`git` block of {kind} `{name}` must declare exactly one selector out of `branch`, `tag`, and `revision`, but {detail}"
+                "`git` block of {label} must declare exactly one selector out of `branch`, `tag`, and `revision`, but {detail}"
             ),
         ));
         ok = false;
@@ -825,7 +1179,7 @@ fn parse_git_reference(
             diags.push(Diagnostic::new(
                 DiagnosticCode::ManifestShape,
                 format!(
-                    "`{field}` of {kind} `{name}` must not start with `-`; it would be interpreted as a git option"
+                    "`{field}` of {label} must not start with `-`; it would be interpreted as a git option"
                 ),
             ));
             return None;
@@ -837,7 +1191,7 @@ fn parse_git_reference(
             if branch.is_empty() {
                 diags.push(Diagnostic::new(
                     DiagnosticCode::ManifestShape,
-                    format!("`branch` of {kind} `{name}` must not be empty"),
+                    format!("`branch` of {label} must not be empty"),
                 ));
                 return None;
             }
@@ -847,7 +1201,7 @@ fn parse_git_reference(
             if tag.is_empty() {
                 diags.push(Diagnostic::new(
                     DiagnosticCode::ManifestShape,
-                    format!("`tag` of {kind} `{name}` must not be empty"),
+                    format!("`tag` of {label} must not be empty"),
                 ));
                 return None;
             }
@@ -856,7 +1210,7 @@ fn parse_git_reference(
                 diags.push(Diagnostic::new(
                     DiagnosticCode::ManifestShape,
                     format!(
-                        "`tag` of {kind} `{name}` must not contain `:`; it would be interpreted as a git refspec separator"
+                        "`tag` of {label} must not contain `:`; it would be interpreted as a git refspec separator"
                     ),
                 ));
                 return None;
@@ -866,7 +1220,7 @@ fn parse_git_reference(
                 diags.push(Diagnostic::new(
                     DiagnosticCode::ManifestShape,
                     format!(
-                        "`tag` of {kind} `{name}` must be a bare tag name without a `refs/` prefix; the `refs/tags/` namespace is applied during resolution"
+                        "`tag` of {label} must be a bare tag name without a `refs/` prefix; the `refs/tags/` namespace is applied during resolution"
                     ),
                 ));
                 return None;
@@ -878,7 +1232,7 @@ fn parse_git_reference(
                 diags.push(Diagnostic::new(
                     DiagnosticCode::InvalidRevision,
                     format!(
-                        "`revision` of {kind} `{name}` (`{revision_raw}`) must be exactly 40 lowercase hexadecimal characters"
+                        "`revision` of {label} (`{revision_raw}`) must be exactly 40 lowercase hexadecimal characters"
                     ),
                 ));
                 return None;
@@ -893,13 +1247,13 @@ fn parse_git_reference(
         diags.push(Diagnostic::new(
             DiagnosticCode::UnsupportedSourceReference,
             format!(
-                "{kind} `{name}` uses a GitHub tree/blob URL shorthand; use the normalized url + selector + path form"
+                "{label} uses a GitHub tree/blob URL shorthand; use the normalized url + selector + path form"
             ),
         ));
         return None;
     }
 
-    if let Err(d) = validate_source_path(&path, kind, name) {
+    if let Err(d) = validate_source_path(&path, label) {
         diags.push(d);
         return None;
     }
@@ -913,16 +1267,13 @@ fn parse_git_reference(
 
 fn parse_local_reference(
     node: &KdlNode,
-    kind: &str,
-    name: &str,
+    label: &str,
     diags: &mut Vec<Diagnostic>,
 ) -> Option<SourceReference> {
     if first_string_arg(node).is_some() {
         diags.push(Diagnostic::new(
             DiagnosticCode::ManifestShape,
-            format!(
-                "`local` block of {kind} `{name}` takes no argument; declare `path` inside the block"
-            ),
+            format!("`local` block of {label} takes no argument; declare `path` inside the block"),
         ));
         return None;
     }
@@ -939,7 +1290,7 @@ fn parse_local_reference(
                 ("path", None) => {
                     diags.push(Diagnostic::new(
                         DiagnosticCode::ManifestShape,
-                        format!("`path` of {kind} `{name}` must have a string value"),
+                        format!("`path` of {label} must have a string value"),
                     ));
                     ok = false;
                 }
@@ -947,7 +1298,7 @@ fn parse_local_reference(
                     diags.push(Diagnostic::new(
                         DiagnosticCode::UnsupportedSourceReference,
                         format!(
-                            "`local` block of {kind} `{name}` uses unsupported field `{other}`; it accepts only path"
+                            "`local` block of {label} uses unsupported field `{other}`; it accepts only path"
                         ),
                     ));
                     ok = false;
@@ -959,7 +1310,7 @@ fn parse_local_reference(
     let Some(path) = path else {
         diags.push(Diagnostic::new(
             DiagnosticCode::ManifestShape,
-            format!("`local` block of {kind} `{name}` is missing required field `path`"),
+            format!("`local` block of {label} is missing required field `path`"),
         ));
         return None;
     };
@@ -968,7 +1319,7 @@ fn parse_local_reference(
         return None;
     }
 
-    if let Err(d) = validate_local_source_path(&path, kind, name) {
+    if let Err(d) = validate_local_source_path(&path, label) {
         diags.push(d);
         return None;
     }
@@ -978,12 +1329,12 @@ fn parse_local_reference(
 
 fn parse_gist_reference(
     node: &KdlNode,
-    kind: &str,
-    name: &str,
+    shape: ReferenceShape,
+    label: &str,
     diags: &mut Vec<Diagnostic>,
 ) -> Option<SourceReference> {
-    // Only the directory-shaped Skill Gist selects the pinned revision root; every file-shaped kind (`agent`, `instruction`) selects one `file` inside it, so a new file-shaped kind inherits this contract instead of adding a kind-specific branch.
-    let file_supported = kind != "skill";
+    // Only the directory-shaped Skill Gist selects the pinned revision root; every file-shaped kind (`agent`, `instruction`, `extends`) selects one `file` inside it, so a new file-shaped kind inherits this contract instead of adding a kind-specific branch.
+    let file_supported = shape == ReferenceShape::File;
     let accepted_fields = if file_supported {
         "id + revision + file"
     } else {
@@ -994,7 +1345,7 @@ fn parse_gist_reference(
         diags.push(Diagnostic::new(
             DiagnosticCode::ManifestShape,
             format!(
-                "`gist` block of {kind} `{name}` takes no argument; declare {accepted_fields} inside the block"
+                "`gist` block of {label} takes no argument; declare {accepted_fields} inside the block"
             ),
         ));
         return None;
@@ -1022,7 +1373,7 @@ fn parse_gist_reference(
                         diags.push(Diagnostic::new(
                             DiagnosticCode::ManifestShape,
                             format!(
-                                "`gist` block of {kind} `{name}` declares `{field_name}` more than once"
+                                "`gist` block of {label} declares `{field_name}` more than once"
                             ),
                         ));
                         ok = false;
@@ -1033,7 +1384,7 @@ fn parse_gist_reference(
                 (Some(_), None) => {
                     diags.push(Diagnostic::new(
                         DiagnosticCode::ManifestShape,
-                        format!("`{field_name}` of {kind} `{name}` must have a string value"),
+                        format!("`{field_name}` of {label} must have a string value"),
                     ));
                     ok = false;
                 }
@@ -1041,7 +1392,7 @@ fn parse_gist_reference(
                     diags.push(Diagnostic::new(
                         DiagnosticCode::UnsupportedSourceReference,
                         format!(
-                            "`gist` block of {kind} `{name}` uses unsupported field `{field_name}`; it accepts only {accepted_fields}"
+                            "`gist` block of {label} uses unsupported field `{field_name}`; it accepts only {accepted_fields}"
                         ),
                     ));
                     ok = false;
@@ -1058,7 +1409,7 @@ fn parse_gist_reference(
         if value.is_none() {
             diags.push(Diagnostic::new(
                 DiagnosticCode::ManifestShape,
-                format!("`gist` block of {kind} `{name}` is missing required field `{field}`"),
+                format!("`gist` block of {label} is missing required field `{field}`"),
             ));
             ok = false;
         }
@@ -1075,7 +1426,7 @@ fn parse_gist_reference(
         diags.push(Diagnostic::new(
             DiagnosticCode::InvalidGistId,
             format!(
-                "`id` of {kind} `{name}` (`{id_raw}`) must be a non-empty lowercase hexadecimal Gist id"
+                "`id` of {label} (`{id_raw}`) must be a non-empty lowercase hexadecimal Gist id"
             ),
         ));
         return None;
@@ -1085,7 +1436,7 @@ fn parse_gist_reference(
         diags.push(Diagnostic::new(
             DiagnosticCode::InvalidRevision,
             format!(
-                "`revision` of {kind} `{name}` (`{revision_raw}`) must be exactly 40 lowercase hexadecimal characters"
+                "`revision` of {label} (`{revision_raw}`) must be exactly 40 lowercase hexadecimal characters"
             ),
         ));
         return None;
@@ -1093,7 +1444,7 @@ fn parse_gist_reference(
 
     let selector = if let Some(file) = file {
         // The `file` path follows the same safe-relative-path policy as a Git source path; it is resolved and containment-checked against the exported Gist content during materialization.
-        if let Err(d) = validate_source_path(&file, kind, name) {
+        if let Err(d) = validate_source_path(&file, label) {
             diags.push(d);
             return None;
         }
@@ -1634,57 +1985,6 @@ pub(crate) fn validate_when_value(value: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn validate_references(manifest: &Manifest, diags: &mut Vec<Diagnostic>) {
-    // Every target selects from the same provider pool, so each target's references are checked against the same `provider.skills` / `provider.agents`.
-    for (ai, consumer) in manifest.consumer.targets() {
-        let target = ai.as_str();
-        for usage in &consumer.use_skills {
-            let name = &usage.name;
-            if !manifest.provider.skills.iter().any(|s| &s.name == name) {
-                diags.push(Diagnostic::new(
-                    DiagnosticCode::UnknownSourceReference,
-                    format!(
-                        "`consumer.{target}` `use-skills` references `{name}`, which is not declared under `provider.skills`"
-                    ),
-                ));
-            }
-        }
-        for (name, operations) in &consumer.skill_overrides {
-            if !consumer.use_skills.iter().any(|usage| &usage.name == name) {
-                let operations = operations
-                    .iter()
-                    .map(Operation::describe)
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                diags.push(Diagnostic::new(DiagnosticCode::ManifestShape,
-                    format!("consumer.{target}: skill `{name}` SKILL.md ({operations}) is not selected by this consumer")));
-            }
-        }
-        for name in &consumer.use_agents {
-            if !manifest.provider.agents.iter().any(|s| &s.name == name) {
-                diags.push(Diagnostic::new(
-                    DiagnosticCode::UnknownSourceReference,
-                    format!(
-                        "`consumer.{target}` `use-agents` references `{name}`, which is not declared under `provider.agents`"
-                    ),
-                ));
-            }
-        }
-
-        // A `when` rule only exists in the generated instruction file, so annotating a selection without the target's base document source would accept syntax the pipeline then ignores.
-        if consumer.use_skills.iter().any(|u| !u.whens.is_empty())
-            && manifest.provider.instructions.get(ai).is_none()
-        {
-            diags.push(Diagnostic::new(
-                DiagnosticCode::ManifestShape,
-                format!(
-                    "`consumer.{target}` declares `when` usage rules, but `provider.instructions.{target}` is not declared"
-                ),
-            ));
-        }
-    }
-}
-
 /// Source names become path segments under `.claude/`, so they must be single safe segments.
 pub(crate) fn validate_name(name: &str, kind: &str) -> Result<(), Diagnostic> {
     let safe = !name.is_empty()
@@ -1707,11 +2007,7 @@ pub(crate) fn validate_name(name: &str, kind: &str) -> Result<(), Diagnostic> {
 
 /// Local paths resolve from the manifest directory, so `..` segments are allowed for sibling repositories.
 /// Absolute paths are a portability hazard in a shared manifest, so v0.0.x rejects them until support is decided explicitly.
-pub(crate) fn validate_local_source_path(
-    path: &str,
-    kind: &str,
-    name: &str,
-) -> Result<(), Diagnostic> {
+pub(crate) fn validate_local_source_path(path: &str, label: &str) -> Result<(), Diagnostic> {
     // The manifest is shared across hosts, so Windows-style absolute forms (drive letter, `\` root, UNC) are rejected on every platform, not only where `Path::is_absolute` recognizes them.
     let absolute_like = path.starts_with('/')
         || path.starts_with('\\')
@@ -1721,7 +2017,7 @@ pub(crate) fn validate_local_source_path(
         return Err(Diagnostic::new(
             DiagnosticCode::UnsupportedSourceReference,
             format!(
-                "{kind} `{name}` local path `{path}` is absolute; v0.0.x accepts only paths relative to the manifest directory"
+                "{label} local path `{path}` is absolute; v0.0.x accepts only paths relative to the manifest directory"
             ),
         ));
     }
@@ -1729,7 +2025,7 @@ pub(crate) fn validate_local_source_path(
         return Err(Diagnostic::new(
             DiagnosticCode::ManifestShape,
             format!(
-                "{kind} `{name}` local path `{path}` must be a non-empty relative path without empty segments"
+                "{label} local path `{path}` must be a non-empty relative path without empty segments"
             ),
         ));
     }
@@ -1738,7 +2034,7 @@ pub(crate) fn validate_local_source_path(
 
 /// A lone `.` selects the source root; dot segments inside a longer path are rejected rather
 /// than normalized so that path containment does not depend on host-specific normalization.
-pub(crate) fn validate_source_path(path: &str, kind: &str, name: &str) -> Result<(), Diagnostic> {
+pub(crate) fn validate_source_path(path: &str, label: &str) -> Result<(), Diagnostic> {
     if path == "." {
         return Ok(());
     }
@@ -1751,7 +2047,7 @@ pub(crate) fn validate_source_path(path: &str, kind: &str, name: &str) -> Result
         Err(Diagnostic::new(
             DiagnosticCode::UnsafePath,
             format!(
-                "{kind} `{name}` path `{path}` must be `.` or a relative path without empty, `.`, or `..` segments"
+                "{label} path `{path}` must be `.` or a relative path without empty, `.`, or `..` segments"
             ),
         ))
     } else {
@@ -2699,7 +2995,7 @@ enozunu config-version=1 {
 "#;
         let manifest = parse(text).unwrap();
         assert_eq!(
-            manifest.provider.instructions.claude,
+            manifest.provider.instructions.claude.map(|s| s.reference),
             Some(SourceReference::Git {
                 url: "https://example.com/r".to_owned(),
                 selector: GitSelector::Branch("main".to_owned()),
@@ -2707,7 +3003,7 @@ enozunu config-version=1 {
             })
         );
         assert_eq!(
-            manifest.provider.instructions.codex,
+            manifest.provider.instructions.codex.map(|s| s.reference),
             Some(SourceReference::Local {
                 path: "AGENTS.base.md".to_owned(),
             })
@@ -2727,7 +3023,12 @@ enozunu config-version=1 {
             r#"      use-skills "a""#,
         );
         let manifest = parse(&text).unwrap();
-        let Some(SourceReference::Gist { selector, .. }) = &manifest.provider.instructions.claude
+        let Some(SourceReference::Gist { selector, .. }) = manifest
+            .provider
+            .instructions
+            .claude
+            .as_ref()
+            .map(|s| &s.reference)
         else {
             panic!("expected a gist instruction source");
         };
@@ -2869,7 +3170,11 @@ enozunu config-version=1 {
         );
         let manifest = parse(&text).unwrap();
         assert_eq!(
-            manifest.provider.instructions.get(TargetAi::Claude),
+            manifest
+                .provider
+                .instructions
+                .get(TargetAi::Claude)
+                .map(|s| &s.reference),
             Some(&SourceReference::Local {
                 path: "AGENTS.base.md".to_owned()
             })
@@ -3768,5 +4073,278 @@ enozunu config-version=1 {
           file "../escape.md""#,
         );
         assert!(codes(parse(&text)).contains(&DiagnosticCode::UnsafePath));
+    }
+
+    /// Parses `texts` as one `extends` chain ordered from the deepest base to the root, and composes it.
+    fn compose_chain(texts: &[&str]) -> Result<Manifest, Vec<Diagnostic>> {
+        let depth = texts.len() - 1;
+        let layers = texts
+            .iter()
+            .enumerate()
+            .map(|(i, text)| {
+                let mut id = LayerId::ROOT;
+                for _ in 0..(depth - i) {
+                    id = id.parent();
+                }
+                parse_layer(text, id).expect("test layer must parse")
+            })
+            .collect();
+        compose(layers, &|id| format!("layer {}", id.depth()))
+    }
+
+    const BASE_PROVIDER: &str = r#"
+enozunu config-version=1 {
+  provider {
+    skills {
+      skill "a" { local { path "skills/a" } }
+    }
+    agents {
+      agent "x" { local { path "agents/x.md" } }
+    }
+    instructions {
+      claude { local { path "CLAUDE.base.md" } }
+    }
+  }
+}
+"#;
+
+    #[test]
+    fn a_layer_may_be_a_provider_only_or_consumer_only_fragment() {
+        let manifest = compose_chain(&[
+            BASE_PROVIDER,
+            r#"enozunu config-version=1 { consumer { claude { use-skills "a"; use-agents "x" } } }"#,
+        ])
+        .unwrap();
+        assert_eq!(
+            manifest.provider.skills[0].declared_in,
+            LayerId::ROOT.parent()
+        );
+        let claude = manifest.consumer.claude.unwrap();
+        assert_eq!(claude.use_skills[0].name, "a");
+        assert_eq!(claude.use_agents, ["x"]);
+    }
+
+    #[test]
+    fn the_effective_manifest_needs_a_consumer_from_some_layer() {
+        let result = compose_chain(&[BASE_PROVIDER, "enozunu config-version=1 { provider {} }"]);
+        assert!(
+            messages(result)[0]
+                .contains("no manifest in the `extends` chain declares a `consumer` block")
+        );
+    }
+
+    #[test]
+    fn providers_and_selections_concatenate_from_base_to_derived_keeping_every_when() {
+        let manifest = compose_chain(&[
+            r#"
+enozunu config-version=1 {
+  provider {
+    skills { skill "a" { local { path "skills/a" } } }
+    instructions { claude { local { path "CLAUDE.base.md" } } }
+  }
+  consumer { claude { use-skills "a" { when "base rule 1"; when "base rule 2" } } }
+}
+"#,
+            r#"
+enozunu config-version=1 {
+  provider { skills { skill "b" { local { path "skills/b" } } } }
+  consumer { claude { use-skills "b" { when "derived rule" } } }
+}
+"#,
+        ])
+        .unwrap();
+        let names: Vec<_> = manifest
+            .provider
+            .skills
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect();
+        assert_eq!(names, ["a", "b"]);
+        assert_eq!(
+            manifest.consumer.claude.unwrap().use_skills,
+            [
+                SkillUsage {
+                    name: "a".to_owned(),
+                    whens: vec!["base rule 1".to_owned(), "base rule 2".to_owned()],
+                },
+                SkillUsage {
+                    name: "b".to_owned(),
+                    whens: vec!["derived rule".to_owned()],
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn an_inherited_provider_declaration_cannot_be_redeclared_even_identically() {
+        let result = compose_chain(&[
+            BASE_PROVIDER,
+            r#"
+enozunu config-version=1 {
+  provider {
+    skills { skill "a" { local { path "skills/a" } } }
+    instructions { claude { local { path "CLAUDE.base.md" } } }
+  }
+  consumer { claude {} }
+}
+"#,
+        ]);
+        let diags = result.unwrap_err();
+        assert!(
+            diags
+                .iter()
+                .all(|d| d.code == DiagnosticCode::DuplicateSourceName)
+        );
+        let messages: Vec<_> = diags.iter().map(|d| d.message.as_str()).collect();
+        assert_eq!(
+            messages,
+            [
+                "skill source `a` is declared in both layer 1 and layer 0; `extends` composes additively, so an inherited declaration cannot be redeclared or overridden",
+                "`provider.instructions.claude` is declared in both layer 1 and layer 0; `extends` composes additively, so an inherited declaration cannot be redeclared or overridden",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_selection_repeated_across_layers_is_rejected_with_or_without_when() {
+        let result = compose_chain(&[
+            r#"
+enozunu config-version=1 {
+  provider {
+    skills { skill "a" { local { path "skills/a" } } }
+    instructions { claude { local { path "CLAUDE.base.md" } } }
+  }
+  consumer { claude { use-skills "a" } }
+}
+"#,
+            r#"enozunu config-version=1 { consumer { claude { use-skills "a" { when "again" } } } }"#,
+        ]);
+        assert_eq!(
+            messages(result),
+            [
+                "in layer 0: `consumer.claude` selects skill `a`, which a manifest it extends already selects for `claude`; `extends` composes additively, so a selection cannot be repeated across manifests"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_selection_repeated_inside_one_layer_of_a_chain_stays_valid() {
+        let manifest = compose_chain(&[
+            BASE_PROVIDER,
+            r#"enozunu config-version=1 { consumer { claude { use-skills "a"; use-skills "a" } } }"#,
+        ])
+        .unwrap();
+        assert_eq!(manifest.consumer.claude.unwrap().use_skills.len(), 2);
+    }
+
+    #[test]
+    fn the_same_selection_for_different_targets_is_not_a_repeat() {
+        compose_chain(&[
+            r#"
+enozunu config-version=1 {
+  provider { skills { skill "a" { local { path "skills/a" } } } }
+  consumer { claude { use-skills "a" } }
+}
+"#,
+            r#"enozunu config-version=1 { consumer { codex { use-skills "a" } } }"#,
+        ])
+        .unwrap();
+    }
+
+    #[test]
+    fn a_base_cannot_select_a_provider_only_a_descendant_declares() {
+        let result = compose_chain(&[
+            r#"enozunu config-version=1 { consumer { claude { use-skills "a"; use-agents "x" } } }"#,
+            BASE_PROVIDER,
+        ]);
+        assert_eq!(
+            messages(result),
+            [
+                "in layer 1: `consumer.claude` `use-skills` references `a`, which is not declared under `provider.skills` in this manifest or a manifest it extends",
+                "in layer 1: `consumer.claude` `use-agents` references `x`, which is not declared under `provider.agents` in this manifest or a manifest it extends",
+            ]
+        );
+    }
+
+    #[test]
+    fn when_rules_may_use_an_inherited_instruction_but_never_a_descendant_one() {
+        compose_chain(&[
+            BASE_PROVIDER,
+            r#"enozunu config-version=1 { consumer { claude { use-skills "a" { when "editing" } } } }"#,
+        ])
+        .unwrap();
+
+        let result = compose_chain(&[
+            r#"
+enozunu config-version=1 {
+  provider { skills { skill "a" { local { path "skills/a" } } } }
+  consumer { claude { use-skills "a" { when "editing" } } }
+}
+"#,
+            r#"
+enozunu config-version=1 {
+  provider { instructions { claude { local { path "CLAUDE.base.md" } } } }
+}
+"#,
+        ]);
+        assert_eq!(
+            messages(result),
+            [
+                "in layer 1: `consumer.claude` declares `when` usage rules, but `provider.instructions.claude` is not declared in this manifest or a manifest it extends"
+            ]
+        );
+    }
+
+    #[test]
+    fn use_same_skills_resolves_within_the_declaring_layer_only() {
+        // `consumer.claude` exists only in the base, so the derived `use-same-skills "claude"` has nothing to reference inside its own manifest.
+        assert!(
+            parse_layer(
+                r#"enozunu config-version=1 { consumer { codex { use-same-skills "claude" } } }"#,
+                LayerId::ROOT,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn skill_overrides_compose_additively_toward_inherited_selections() {
+        let base = r#"
+enozunu config-version=1 {
+  provider { skills { skill "a" { local { path "skills/a" } } } }
+  consumer {
+    claude {
+      use-skills "a"
+      override-skill "a" { frontmatter "SKILL.md" { set "description" "base" } }
+    }
+  }
+}
+"#;
+        let manifest = compose_chain(&[
+            base,
+            r#"enozunu config-version=1 { consumer { claude { override-skill "a" { frontmatter "SKILL.md" { set "model" "derived" } } } } }"#,
+        ])
+        .unwrap();
+        assert_eq!(
+            manifest.consumer.claude.unwrap().skill_overrides["a"].len(),
+            2
+        );
+
+        let conflicting = compose_chain(&[
+            base,
+            r#"enozunu config-version=1 { consumer { claude { override-skill "a" { frontmatter "SKILL.md" { set "description" "derived" } } } } }"#,
+        ]);
+        assert_eq!(conflicting.unwrap_err().len(), 1);
+
+        let reversed = compose_chain(&[
+            r#"
+enozunu config-version=1 {
+  provider { skills { skill "a" { local { path "skills/a" } } } }
+  consumer { claude { override-skill "a" { frontmatter "SKILL.md" { set "description" "base" } } } }
+}
+"#,
+            r#"enozunu config-version=1 { consumer { claude { use-skills "a" } } }"#,
+        ]);
+        assert!(messages(reversed)[0].contains("is not selected by this consumer"));
     }
 }

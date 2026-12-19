@@ -4266,6 +4266,94 @@ enozunu config-version=1 {
         );
     }
 
+    /// Every reference a consumer layer can make: its name, the declaration it depends on (added under `provider`, or under `consumer.claude` when it is itself a selection), and the reference.
+    ///
+    /// Skill `a` is always declared in the deepest layer, so each case varies only the layer of the one declaration it depends on.
+    const LAYER_REFERENCES: [(&str, Declares, &str); 4] = [
+        (
+            "use-skills",
+            Declares::Provider(r#"skills { skill "b" { local { path "skills/b" } } }"#),
+            r#"use-skills "b""#,
+        ),
+        (
+            "use-agents",
+            Declares::Provider(r#"agents { agent "x" { local { path "agents/x.md" } } }"#),
+            r#"use-agents "x""#,
+        ),
+        (
+            "when",
+            Declares::Provider(r#"instructions { claude { local { path "CLAUDE.base.md" } } }"#),
+            r#"use-skills "a" { when "editing" }"#,
+        ),
+        (
+            "override-skill",
+            Declares::Selection(r#"use-skills "a""#),
+            r#"override-skill "a" { frontmatter "SKILL.md" { set "description" "d" } }"#,
+        ),
+    ];
+
+    #[derive(Clone, Copy)]
+    enum Declares {
+        Provider(&'static str),
+        Selection(&'static str),
+    }
+
+    #[test]
+    fn a_layer_may_reference_only_what_it_or_a_base_declares() {
+        const DEPTH: usize = 3;
+        for (kind, declaration, reference) in LAYER_REFERENCES {
+            // Indices run from the deepest base (0) to the root.
+            for declared_at in 0..DEPTH {
+                for referenced_at in 0..DEPTH {
+                    let texts: Vec<String> = (0..DEPTH)
+                        .map(|layer| {
+                            let mut provider = Vec::new();
+                            let mut claude = Vec::new();
+                            if layer == 0 {
+                                provider.push(r#"skills { skill "a" { local { path "skills/a" } } }"#);
+                            }
+                            if layer == declared_at {
+                                match declaration {
+                                    Declares::Provider(text) => provider.push(text),
+                                    Declares::Selection(text) => claude.push(text),
+                                }
+                            }
+                            if layer == referenced_at {
+                                claude.push(reference);
+                            }
+                            // Two `skills` blocks would be a layer-local error, so the deepest layer's are joined.
+                            let provider = provider.join("\n").replace("}\nskills {", "\n");
+                            format!(
+                                "enozunu config-version=1 {{\nprovider {{\n{provider}\n}}\nconsumer {{\nclaude {{\n{}\n}}\n}}\n}}",
+                                claude.join("\n")
+                            )
+                        })
+                        .collect();
+                    let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+
+                    let result = compose_chain(&texts);
+
+                    let case = format!(
+                        "{kind}: declared in layer index {declared_at}, referenced in layer index {referenced_at}"
+                    );
+                    if declared_at <= referenced_at {
+                        assert!(result.is_ok(), "{case}: {:?}", result.err());
+                    } else {
+                        // `compose_chain` names layers by their distance from the root.
+                        let referencing = DEPTH - 1 - referenced_at;
+                        let messages = messages(result);
+                        assert_eq!(messages.len(), 1, "{case}: {messages:?}");
+                        assert!(
+                            messages[0].starts_with(&format!("in layer {referencing}: ")),
+                            "{case}: {}",
+                            messages[0]
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn when_rules_may_use_an_inherited_instruction_but_never_a_descendant_one() {
         compose_chain(&[

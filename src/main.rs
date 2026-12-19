@@ -60,7 +60,7 @@ enum Command {
         #[arg(long, default_value = ".")]
         project_root: PathBuf,
     },
-    /// Parse and validate the manifest without materializing anything.
+    /// Parse and validate the manifest, and the manifests it extends, without materializing anything.
     Validate {
         /// Path to the manifest. Defaults to enozunu.kdl in the project root.
         #[arg(long)]
@@ -211,7 +211,9 @@ fn main() -> ExitCode {
             project_root,
         } => {
             let manifest_path = manifest.unwrap_or_else(|| project_root.join(MANIFEST_FILE_NAME));
-            enozunu::load_manifest(&manifest_path).map(|_| {
+            // Only an `extends` chain with a Git or Gist source ever reaches the resolver.
+            let resolver = CommandGitResolver::new(project_root.join(".enozunu/cache"));
+            enozunu::load_manifest(&manifest_path, &resolver).map(|_| {
                 println!("{} is valid", manifest_path.display());
             })
         }

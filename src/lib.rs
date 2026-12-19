@@ -4,6 +4,7 @@
 
 pub mod add_skill;
 pub mod diagnostics;
+pub mod extends;
 pub mod gist;
 pub mod git;
 pub mod github_url;
@@ -22,6 +23,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use diagnostics::{Diagnostic, DiagnosticCode};
+use extends::ManifestChain;
 use gist::{GistRequest, GistResolver, GitTransportGistResolver};
 use git::{CommitSha, GitError, GitResolutionRequest, GitResolver, GitSelector, ResolvedSource};
 use manifest::{GistArtifactSelector, SourceReference, TargetAi};
@@ -98,15 +100,139 @@ pub struct MaterializeOutcome {
     pub lock_path: PathBuf,
 }
 
-/// Loads and validates the manifest at `manifest_path`.
-pub fn load_manifest(manifest_path: &Path) -> Result<manifest::Manifest, Vec<Diagnostic>> {
-    let text = std::fs::read_to_string(manifest_path).map_err(|e| {
-        vec![Diagnostic::new(
-            DiagnosticCode::Io,
-            format!("failed to read {}: {e}", manifest_path.display()),
-        )]
-    })?;
-    manifest::parse(&text)
+/// Loads and validates the manifest at `manifest_path`, resolving its `extends` chain if it declares one.
+///
+/// A manifest without `extends` is only parsed. A chain is resolved like a `summon` run would resolve it — from the lock file when one records a mutable selector — but the lock file is never written.
+pub fn load_manifest(
+    manifest_path: &Path,
+    resolver: &dyn GitResolver,
+) -> Result<manifest::Manifest, Vec<Diagnostic>> {
+    let mut session = Session::new(resolver, LockMode::Locked, lock_path_for(manifest_path));
+    extends::load(manifest_path, &mut session).map(|(manifest, _)| manifest)
+}
+
+/// The lock file lives next to the root manifest: one lock covers the whole `extends` chain, and a lock beside an inherited manifest is never read.
+fn lock_path_for(manifest_path: &Path) -> PathBuf {
+    let manifest_dir = match manifest_path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    manifest_dir.join(lock::LOCK_FILE_NAME)
+}
+
+/// The lock file as this run's resolution input.
+struct LockInput {
+    exists: bool,
+    /// Recorded revisions to resolve from; empty in `Update` mode, which re-resolves everything.
+    locked: HashMap<(String, GitSelector), CommitSha>,
+}
+
+/// Resolves every remote source of one run — manifest sources and artifact sources alike — at most once per identity, under the run's lock mode.
+///
+/// Sharing one session is what makes a Git `(url, selector)` used by both an `extends` and a Skill resolve once and lock as one entry.
+/// The lock file is read on first need: a standalone manifest reads it after planning, exactly as before inheritance existed, while a chain reads it before fetching its first remote manifest.
+pub(crate) struct Session<'a> {
+    git: &'a dyn GitResolver,
+    lock_mode: LockMode,
+    lock_path: PathBuf,
+    lock: Option<LockInput>,
+    git_sources: HashMap<(String, GitSelector), ResolvedSource>,
+    gist_sources: HashMap<(String, String), ResolvedSource>,
+}
+
+impl<'a> Session<'a> {
+    fn new(git: &'a dyn GitResolver, lock_mode: LockMode, lock_path: PathBuf) -> Self {
+        Self {
+            git,
+            lock_mode,
+            lock_path,
+            lock: None,
+            git_sources: HashMap::new(),
+            gist_sources: HashMap::new(),
+        }
+    }
+
+    /// Reads the lock file once.
+    ///
+    /// A corrupt or unsupported lock file fails every mode, including `Update`: silently rebuilding over a record the user may have meant to keep would destroy the pinned revisions it held.
+    fn lock(&mut self) -> Result<&LockInput, Diagnostic> {
+        if self.lock.is_none() {
+            let record = lock::read(&self.lock_path)?;
+            let locked = match self.lock_mode {
+                LockMode::Update => HashMap::new(),
+                LockMode::Locked | LockMode::Frozen => record
+                    .as_ref()
+                    .map(lock::locked_revisions)
+                    .unwrap_or_default(),
+            };
+            self.lock = Some(LockInput {
+                exists: record.is_some(),
+                locked,
+            });
+        }
+        Ok(self.lock.as_ref().expect("the lock input was just read"))
+    }
+
+    /// Resolves one Git `(url, selector)` once per run.
+    ///
+    /// The selector — kind and value — is part of the key, so a branch whose name looks like a commit id never shares a resolution with a revision of the same text, and a branch never shares one with a tag of the same name.
+    ///
+    /// A locked hit swaps the request selector for the recorded revision while the result stays keyed by the declared selector, so callers and provenance keep addressing sources by what the manifest says. Resolving through the revision path also re-verifies that the materialized commit equals the recorded one, so a locked revision is checked, not trusted.
+    fn resolve_git(
+        &mut self,
+        url: &str,
+        selector: &GitSelector,
+    ) -> Result<ResolvedSource, Diagnostic> {
+        let key = (url.to_owned(), selector.clone());
+        if let Some(source) = self.git_sources.get(&key) {
+            return Ok(source.clone());
+        }
+        let locked_revision = self.lock()?.locked.get(&key).cloned();
+        let request = GitResolutionRequest {
+            url: url.to_owned(),
+            selector: match &locked_revision {
+                Some(revision) => GitSelector::Revision(revision.clone()),
+                None => selector.clone(),
+            },
+        };
+        match self.git.resolve(&request) {
+            Ok(source) => {
+                self.git_sources.insert(key, source.clone());
+                Ok(source)
+            }
+            Err(e) => Err(match (locked_revision, e) {
+                // A recorded revision can vanish upstream (force-push plus pruning); the declared
+                // selector alone cannot say so, so the report points at the lock as the cause and
+                // names the way out.
+                (Some(_), GitError::RevisionNotFound(message)) => Diagnostic::new(
+                    DiagnosticCode::GitResolution,
+                    format!(
+                        "{message}; the locked revision may no longer exist upstream; run `enozunu summon --update` to re-resolve it"
+                    ),
+                ),
+                (_, e) => git_error_diagnostic(e),
+            }),
+        }
+    }
+
+    /// Resolves one Gist `(id, revision)` once per run, so every source referencing that revision shares one exported content tree.
+    fn resolve_gist(
+        &mut self,
+        id: &manifest::GistId,
+        revision: &CommitSha,
+    ) -> Result<ResolvedSource, Diagnostic> {
+        let key = gist_key(id, revision);
+        if let Some(source) = self.gist_sources.get(&key) {
+            return Ok(source.clone());
+        }
+        // Gist sources resolve over the same Git transport, but through the Gist boundary so failures carry Gist-specific diagnostic codes.
+        let source = GitTransportGistResolver::new(self.git).resolve(&GistRequest {
+            id: id.clone(),
+            revision: revision.clone(),
+        })?;
+        self.gist_sources.insert(key, source.clone());
+        Ok(source)
+    }
 }
 
 /// Runs the full materialization pipeline and writes the provenance record and the lock file.
@@ -118,38 +244,22 @@ pub fn run_materialize(
     resolver: &dyn GitResolver,
     lock_mode: LockMode,
 ) -> Result<MaterializeOutcome, Vec<Diagnostic>> {
-    let manifest = load_manifest(manifest_path)?;
+    let lock_path = lock_path_for(manifest_path);
+    let mut session = Session::new(resolver, lock_mode, lock_path.clone());
+    let (manifest, chain) = extends::load(manifest_path, &mut session)?;
     let planned = plan::plan(&manifest)?;
 
-    // Relative `local.path` values resolve from the manifest file's directory, not the process working directory.
-    let manifest_dir = match manifest_path.parent() {
-        Some(dir) if !dir.as_os_str().is_empty() => dir,
-        _ => Path::new("."),
-    };
-
-    // A corrupt or unsupported lock file fails every mode, including `Update`: silently rebuilding
-    // over a record the user may have meant to keep would destroy the pinned revisions it held.
-    let lock_path = manifest_dir.join(lock::LOCK_FILE_NAME);
-    let lock_record = lock::read(&lock_path).map_err(|d| vec![d])?;
-    let locked = match lock_mode {
-        LockMode::Update => HashMap::new(),
-        LockMode::Locked | LockMode::Frozen => lock_record
-            .as_ref()
-            .map(lock::locked_revisions)
-            .unwrap_or_default(),
-    };
-
+    let lock_input = session.lock().map_err(|d| vec![d])?;
     if lock_mode == LockMode::Frozen {
-        let diags = frozen_lock_diagnostics(&planned, lock_record.is_some(), &lock_path, &locked);
+        let diags =
+            frozen_lock_diagnostics(&planned, lock_input.exists, &lock_path, &lock_input.locked);
         if !diags.is_empty() {
             return Err(diags);
         }
     }
 
-    let resolved = resolve_git_sources(&planned, resolver, &locked)?;
-    // Gist sources resolve over the same Git transport, but through the Gist boundary so failures carry Gist-specific diagnostic codes.
-    let gist_resolver = GitTransportGistResolver::new(resolver);
-    let resolved_gists = resolve_gist_sources(&planned, &gist_resolver)?;
+    resolve_git_sources(&planned, &mut session)?;
+    resolve_gist_sources(&planned, &mut session)?;
 
     // Local sources are checked against every target this run writes, not only their own.
     let target_rel_paths: Vec<String> = planned
@@ -157,19 +267,39 @@ pub fn run_materialize(
         .map(|entry| entry.target_rel_path.clone())
         .collect();
 
-    let mut checked = Vec::new();
     let mut diags = Vec::new();
+    if chain.uses_extends() {
+        diags.extend(manifest_overlap_diagnostics(
+            &chain,
+            project_root,
+            &target_rel_paths,
+        ));
+    }
+
+    let mut checked = Vec::new();
     for entry in &planned {
-        let source_base = match &entry.reference {
-            SourceReference::Git { url, selector, .. } => {
-                &resolved[&(url.clone(), selector.clone())].content_root
+        let declared_in = chain.layer(entry.declared_in);
+        let (source_base, local_root) = match &entry.reference {
+            SourceReference::Git { url, selector, .. } => (
+                &session.git_sources[&(url.clone(), selector.clone())].content_root,
+                None,
+            ),
+            // A `local.path` resolves from the manifest that declared it, and stays inside the content of the Git or Gist source that provided that manifest.
+            SourceReference::Local { .. } => {
+                (&declared_in.local_base, declared_in.content_root.as_deref())
             }
-            SourceReference::Local { .. } => manifest_dir,
-            SourceReference::Gist { id, revision, .. } => {
-                &resolved_gists[&gist_key(id, revision)].content_root
-            }
+            SourceReference::Gist { id, revision, .. } => (
+                &session.gist_sources[&gist_key(id, revision)].content_root,
+                None,
+            ),
         };
-        match materialize::check(entry, source_base, project_root, &target_rel_paths) {
+        match materialize::check(
+            entry,
+            source_base,
+            local_root,
+            project_root,
+            &target_rel_paths,
+        ) {
             Ok(mut c) => {
                 // Instructions are rendered here, inside the check phase: the source read, UTF-8 decode, and composition all complete before the first target write, so a failing instruction leaves Skills, agents, and other targets untouched.
                 if entry.kind == ArtifactKind::Instruction {
@@ -185,14 +315,16 @@ pub fn run_materialize(
                 }
                 let origin = match &entry.reference {
                     SourceReference::Git { url, selector, .. } => ResolvedOrigin::Git {
-                        revision: resolved[&(url.clone(), selector.clone())].commit.clone(),
+                        revision: session.git_sources[&(url.clone(), selector.clone())]
+                            .commit
+                            .clone(),
                     },
                     SourceReference::Local { .. } => ResolvedOrigin::Local {
                         resolved_path: c.source_abs.display().to_string(),
                     },
                     SourceReference::Gist { id, revision, .. } => ResolvedOrigin::Gist {
                         id: id.as_str().to_owned(),
-                        revision: resolved_gists[&gist_key(id, revision)].commit.clone(),
+                        revision: session.gist_sources[&gist_key(id, revision)].commit.clone(),
                     },
                 };
                 checked.push((entry, origin, c));
@@ -249,7 +381,8 @@ pub fn run_materialize(
     let lock_outcome = match lock_mode {
         LockMode::Frozen => LockOutcome::NotWritten,
         LockMode::Locked | LockMode::Update => {
-            let record = lock::build(&resolved).map_err(|d| vec![d])?;
+            // Rebuilt from everything this run resolved — `extends` sources included — so a source that left the manifest or the chain is pruned.
+            let record = lock::build(&session.git_sources).map_err(|d| vec![d])?;
             match lock::write(&lock_path, &record).map_err(|d| vec![d])? {
                 lock::WriteOutcome::Created => LockOutcome::Created,
                 lock::WriteOutcome::Updated => LockOutcome::Updated,
@@ -263,6 +396,51 @@ pub fn run_materialize(
         lock: lock_outcome,
         lock_path,
     })
+}
+
+/// Rejects a run whose targets would replace or delete a manifest of its own `extends` chain.
+///
+/// Only manifests read from the filesystem can collide; a manifest from a Git or Gist source lives in the resolver's export. The check applies only to runs that use `extends`, keeping standalone manifests on their established contract.
+fn manifest_overlap_diagnostics(
+    chain: &ManifestChain,
+    project_root: &Path,
+    target_rel_paths: &[String],
+) -> Vec<Diagnostic> {
+    let project_canon = match project_root.canonicalize() {
+        Ok(path) => path,
+        Err(e) => {
+            return vec![Diagnostic::new(
+                DiagnosticCode::Io,
+                format!("failed to resolve project root: {e}"),
+            )];
+        }
+    };
+    let mut diags = Vec::new();
+    for layer in chain.deepest_first() {
+        let resolved_path = match &layer.origin {
+            extends::ManifestOrigin::Local { resolved_path, .. } => resolved_path,
+        };
+        for target_rel_path in target_rel_paths {
+            let target =
+                match materialize::overlap_check_target(&project_canon.join(target_rel_path)) {
+                    Ok(target) => target,
+                    Err(d) => {
+                        diags.push(d);
+                        continue;
+                    }
+                };
+            if resolved_path.starts_with(&target) || target.starts_with(resolved_path) {
+                diags.push(Diagnostic::new(
+                    DiagnosticCode::UnsafePath,
+                    format!(
+                        "{} overlaps the materialization target `{target_rel_path}`; summon would replace or delete a manifest of its own `extends` chain",
+                        layer.display()
+                    ),
+                ));
+            }
+        }
+    }
+    diags
 }
 
 /// Reads and renders one instruction entry's base document with its target's Skill usage rules.
@@ -407,61 +585,23 @@ fn gist_key(id: &manifest::GistId, revision: &git::CommitSha) -> (String, String
     (id.as_str().to_owned(), revision.as_str().to_owned())
 }
 
-/// Resolves each distinct Git (url, selector) pair once so a single run sees one consistent commit per selector.
+/// Resolves every planned Git source, collecting every failure instead of stopping at the first.
 ///
-/// The selector — kind and value — is part of the key, so a branch whose name looks like a commit id never shares a resolution with a revision of the same text, and a branch never shares one with a tag of the same name.
-/// Local and Gist references are skipped here: local paths are checked directly against the filesystem, and Gist sources resolve through the Gist boundary.
-///
-/// A `locked` hit swaps the request selector for the recorded revision while the result stays keyed
-/// by the declared selector, so callers and provenance keep addressing sources by what the manifest
-/// says. Resolving through the revision path also re-verifies that the materialized commit equals
-/// the recorded one, so a locked revision is checked, not trusted.
+/// Local and Gist references are skipped here: local paths are checked directly against the filesystem, and Gist sources resolve through the Gist boundary. A source the `extends` chain already resolved is reused.
 fn resolve_git_sources(
     planned: &[PlannedMaterialization],
-    resolver: &dyn GitResolver,
-    locked: &HashMap<(String, GitSelector), CommitSha>,
-) -> Result<HashMap<(String, GitSelector), ResolvedSource>, Vec<Diagnostic>> {
-    let mut resolved = HashMap::new();
+    session: &mut Session,
+) -> Result<(), Vec<Diagnostic>> {
     let mut diags = Vec::new();
     for entry in planned {
         let SourceReference::Git { url, selector, .. } = &entry.reference else {
             continue;
         };
-        let key = (url.clone(), selector.clone());
-        if resolved.contains_key(&key) {
-            continue;
-        }
-        let locked_revision = locked.get(&key);
-        let request = GitResolutionRequest {
-            url: url.clone(),
-            selector: match locked_revision {
-                Some(revision) => GitSelector::Revision(revision.clone()),
-                None => selector.clone(),
-            },
-        };
-        match resolver.resolve(&request) {
-            Ok(source) => {
-                resolved.insert(key, source);
-            }
-            Err(e) => diags.push(match (locked_revision, e) {
-                // A recorded revision can vanish upstream (force-push plus pruning); the declared
-                // selector alone cannot say so, so the report points at the lock as the cause and
-                // names the way out.
-                (Some(_), GitError::RevisionNotFound(message)) => Diagnostic::new(
-                    DiagnosticCode::GitResolution,
-                    format!(
-                        "{message}; the locked revision may no longer exist upstream; run `enozunu summon --update` to re-resolve it"
-                    ),
-                ),
-                (_, e) => git_error_diagnostic(e),
-            }),
+        if let Err(d) = session.resolve_git(url, selector) {
+            diags.push(d);
         }
     }
-    if diags.is_empty() {
-        Ok(resolved)
-    } else {
-        Err(diags)
-    }
+    if diags.is_empty() { Ok(()) } else { Err(diags) }
 }
 
 /// Maps a Git-source transport failure to a diagnostic.
@@ -476,37 +616,21 @@ pub(crate) fn git_error_diagnostic(error: GitError) -> Diagnostic {
     }
 }
 
-/// Resolves each distinct Gist `(id, revision)` once so every source referencing that revision — Skill or agent — shares one exported content tree.
+/// Resolves every planned Gist source, collecting every failure.
 fn resolve_gist_sources(
     planned: &[PlannedMaterialization],
-    resolver: &dyn GistResolver,
-) -> Result<HashMap<(String, String), ResolvedSource>, Vec<Diagnostic>> {
-    let mut resolved = HashMap::new();
+    session: &mut Session,
+) -> Result<(), Vec<Diagnostic>> {
     let mut diags = Vec::new();
     for entry in planned {
         let SourceReference::Gist { id, revision, .. } = &entry.reference else {
             continue;
         };
-        let key = gist_key(id, revision);
-        if resolved.contains_key(&key) {
-            continue;
-        }
-        let request = GistRequest {
-            id: id.clone(),
-            revision: revision.clone(),
-        };
-        match resolver.resolve(&request) {
-            Ok(source) => {
-                resolved.insert(key, source);
-            }
-            Err(d) => diags.push(d),
+        if let Err(d) = session.resolve_gist(id, revision) {
+            diags.push(d);
         }
     }
-    if diags.is_empty() {
-        Ok(resolved)
-    } else {
-        Err(diags)
-    }
+    if diags.is_empty() { Ok(()) } else { Err(diags) }
 }
 
 #[cfg(test)]

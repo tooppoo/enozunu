@@ -79,6 +79,8 @@ impl LayerId {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManifestLayer {
     pub id: LayerId,
+    /// The manifest this layer directly extends, if any; a manifest extends at most one.
+    pub extends: Option<ManifestReference>,
     pub provider: Provider,
     /// `None` when the layer declares no `consumer` block; the effective manifest still needs one from some layer.
     pub consumer: Option<Consumer>,
@@ -159,6 +161,38 @@ pub enum SourceReference {
     },
 }
 
+/// A source reference read as an Enozunu manifest: the target of an `extends` declaration.
+///
+/// The newtype adds no source kind and no field: `extends` reuses `SourceReference` together with its parser, resolvers, and lock semantics, and only records that the referenced file is read as a manifest.
+/// It is constructed only by the parser through `new`, which refuses a Gist reference that selects the revision root, so a manifest reference is always file-shaped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestReference(SourceReference);
+
+impl ManifestReference {
+    fn new(reference: SourceReference) -> Option<Self> {
+        match reference {
+            SourceReference::Gist {
+                selector: GistArtifactSelector::Root,
+                ..
+            } => None,
+            reference => Some(Self(reference)),
+        }
+    }
+
+    pub fn source(&self) -> &SourceReference {
+        &self.0
+    }
+}
+
+/// The root manifest a command was invoked on, split by whether it extends another manifest.
+#[derive(Debug)]
+pub enum RootManifest {
+    /// A manifest without `extends`, fully validated exactly as before inheritance existed.
+    Standalone(Manifest),
+    /// The root layer of an `extends` chain, still to be resolved and composed.
+    Extends(ManifestLayer),
+}
+
 /// A target AI that Enozunu materializes configuration for.
 ///
 /// Target AI is a closed domain type rather than a manifest string carried downstream, so native paths, the provenance `target_ai`, and CLI rendering all derive from the same validated value.
@@ -232,16 +266,37 @@ impl Consumer {
 ///
 /// Validation collects evidence rather than failing fast: a single run reports as many user-fixable errors as possible.
 /// A standalone manifest is a chain of one layer, so this is `parse_layer` followed by `compose` over that one layer.
+/// A manifest that declares `extends` is rejected here: resolving the chain needs filesystem and network access that only the resolution layer has, so callers that can resolve it use `parse_root` instead.
 pub fn parse(text: &str) -> Result<Manifest, Vec<Diagnostic>> {
+    match parse_root(text)? {
+        RootManifest::Standalone(manifest) => Ok(manifest),
+        RootManifest::Extends(_) => Err(vec![Diagnostic::new(
+            DiagnosticCode::ManifestShape,
+            "manifest declares `extends`, which this command does not support; edit the declarations in the manifest that holds them, or run `enozunu validate` / `enozunu summon` on the extending manifest",
+        )]),
+    }
+}
+
+/// Parses the root manifest of a command.
+///
+/// A manifest without `extends` is validated completely, with exactly the diagnostics a standalone manifest has always produced. A manifest with `extends` is returned as its root layer once every layer-local rule passes; the rest of the chain is resolved and composed by the caller.
+pub fn parse_root(text: &str) -> Result<RootManifest, Vec<Diagnostic>> {
     let mut diags = Vec::new();
     let layer = parse_layer_collecting(text, LayerId::ROOT, &mut diags)?;
+    if layer.extends.is_some() {
+        return if diags.is_empty() {
+            Ok(RootManifest::Extends(layer))
+        } else {
+            Err(diags)
+        };
+    }
     let manifest = compose_collecting(
         vec![layer],
         &|_| unreachable!("a single-layer composition names no layer"),
         &mut diags,
     );
     if diags.is_empty() {
-        Ok(manifest)
+        Ok(RootManifest::Standalone(manifest))
     } else {
         Err(diags)
     }
@@ -283,6 +338,7 @@ fn parse_layer_collecting(
     check_config_version(root, diags);
 
     let children = root.children();
+    let extends = parse_extends(children, diags);
     let provider = children
         .and_then(|c| c.get("provider"))
         .map(|n| parse_provider(n, id, diags));
@@ -319,7 +375,7 @@ fn parse_layer_collecting(
     if let Some(children) = children {
         for node in children.nodes() {
             let name = node.name().value();
-            if name != "provider" && name != "consumer" {
+            if name != "provider" && name != "consumer" && name != "extends" {
                 diags.push(Diagnostic::new(
                     DiagnosticCode::ManifestShape,
                     format!("unknown block `{name}` under `enozunu`"),
@@ -330,8 +386,51 @@ fn parse_layer_collecting(
 
     Ok(ManifestLayer {
         id,
+        extends,
         provider: provider.unwrap_or_default(),
         consumer,
+    })
+}
+
+/// Parses the root-level `extends` declaration: at most one per manifest, with no argument or property and exactly one `git` / `local` / `gist` block.
+///
+/// The block is parsed by the shared source reference parser as a file-shaped reference, so `extends` accepts exactly the provider source contracts — `url` + one selector + `path`, `path`, or `id` + `revision` + `file` — and nothing manifest-specific.
+fn parse_extends(
+    children: Option<&KdlDocument>,
+    diags: &mut Vec<Diagnostic>,
+) -> Option<ManifestReference> {
+    let nodes: Vec<_> = children
+        .map(|c| {
+            c.nodes()
+                .iter()
+                .filter(|n| n.name().value() == "extends")
+                .collect()
+        })
+        .unwrap_or_default();
+    let node = match nodes.as_slice() {
+        [] => return None,
+        [node] => node,
+        _ => {
+            diags.push(Diagnostic::new(
+                DiagnosticCode::ManifestShape,
+                format!(
+                    "`extends` is declared {} times; a manifest extends at most one manifest",
+                    nodes.len()
+                ),
+            ));
+            return None;
+        }
+    };
+    if !node.entries().is_empty() {
+        diags.push(Diagnostic::new(
+            DiagnosticCode::ManifestShape,
+            "`extends` takes no argument or property; declare exactly one `git`, `local`, or `gist` block inside it",
+        ));
+        return None;
+    }
+    parse_source_reference(node, ReferenceShape::File, "`extends`", diags).map(|reference| {
+        ManifestReference::new(reference)
+            .expect("a file-shaped reference never selects a Gist root")
     })
 }
 

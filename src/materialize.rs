@@ -53,22 +53,30 @@ pub(crate) fn override_diagnostic(
 
 /// Verifies the source artifact for `entry` without touching the target.
 ///
-/// `source_base` is the exported content root for Git and Gist references and the manifest file's containing directory for local references.
+/// `source_base` is the exported content root for Git and Gist references and, for local references, the directory of the manifest that declared the source.
+/// `local_root` is set when that manifest was itself read from a Git or Gist source: a local source must then stay inside that source's canonical content root, so an inherited remote manifest cannot reach outside the content it was fetched with.
 /// `planned_target_rel_paths` lists every target path the current run will write; local sources are checked for overlap against all of them, because any of those writes could destroy an overlapping local source mid-run.
 pub fn check(
     entry: &PlannedMaterialization,
     source_base: &Path,
+    local_root: Option<&Path>,
     project_root: &Path,
     planned_target_rel_paths: &[String],
 ) -> Result<CheckedMaterialization, Diagnostic> {
-    let mut checked = check_source(entry, source_base, project_root, planned_target_rel_paths)
-        .map_err(|diag| {
-            if entry.skill_overrides.is_empty() {
-                diag
-            } else {
-                override_diagnostic(entry, diag)
-            }
-        })?;
+    let mut checked = check_source(
+        entry,
+        source_base,
+        local_root,
+        project_root,
+        planned_target_rel_paths,
+    )
+    .map_err(|diag| {
+        if entry.skill_overrides.is_empty() {
+            diag
+        } else {
+            override_diagnostic(entry, diag)
+        }
+    })?;
     if !entry.skill_overrides.is_empty() {
         let rendered = (|| {
             let source =
@@ -104,6 +112,7 @@ pub fn check(
 fn check_source(
     entry: &PlannedMaterialization,
     source_base: &Path,
+    local_root: Option<&Path>,
     project_root: &Path,
     planned_target_rel_paths: &[String],
 ) -> Result<CheckedMaterialization, Diagnostic> {
@@ -115,6 +124,7 @@ fn check_source(
             entry,
             path,
             source_base,
+            local_root,
             project_root,
             planned_target_rel_paths,
         ),
@@ -288,6 +298,7 @@ fn check_local_source(
     entry: &PlannedMaterialization,
     source_path: &str,
     manifest_dir: &Path,
+    local_root: Option<&Path>,
     project_root: &Path,
     planned_target_rel_paths: &[String],
 ) -> Result<CheckedMaterialization, Diagnostic> {
@@ -339,6 +350,21 @@ fn check_local_source(
         )
     })?;
 
+    // Canonicalization resolves symlinked ancestors too, so this also rejects an escape through a link inside the remote content.
+    if let Some(root) = local_root
+        && !source_canon.starts_with(root)
+    {
+        return Err(Diagnostic::new(
+            DiagnosticCode::UnsafePath,
+            format!(
+                "{} `{}`: local source path `{}` escapes the content of the source that provides its declaring manifest",
+                entry.kind.as_str(),
+                entry.source_name,
+                source_path
+            ),
+        ));
+    }
+
     // A local source can point back into the target project, so a source overlapping any target written this run would be deleted before copying or copied into itself.
     let project_canon = project_root.canonicalize().map_err(|e| {
         Diagnostic::new(
@@ -377,7 +403,7 @@ fn check_local_source(
 /// Resolves a target path for overlap comparison so the comparison matches execution's delete-and-write semantics.
 ///
 /// Symlinked ancestors are resolved because execution traverses them to the physical write location; a symlink at the final component is kept as its own path because execution replaces the symlink, not its destination, so only the symlink itself can collide with a source.
-fn overlap_check_target(path: &Path) -> Result<PathBuf, Diagnostic> {
+pub(crate) fn overlap_check_target(path: &Path) -> Result<PathBuf, Diagnostic> {
     if path.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
         let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
             return Err(Diagnostic::new(
@@ -641,6 +667,7 @@ mod tests {
         check(
             entry,
             source_base,
+            None,
             project_root,
             std::slice::from_ref(&entry.target_rel_path),
         )
@@ -1273,6 +1300,7 @@ mod tests {
         let diag = check(
             &entry,
             tmp.path(),
+            None,
             tmp.path(),
             &[
                 entry.target_rel_path.clone(),

@@ -60,7 +60,7 @@ enum Command {
         #[arg(long, default_value = ".")]
         project_root: PathBuf,
     },
-    /// Parse and validate the manifest without materializing anything.
+    /// Parse and validate the manifest, and the manifests it extends, without materializing anything.
     Validate {
         /// Path to the manifest. Defaults to enozunu.kdl in the project root.
         #[arg(long)]
@@ -110,8 +110,9 @@ fn main() -> ExitCode {
             project_root,
         } => {
             let manifest_path = manifest.unwrap_or_else(|| project_root.join(MANIFEST_FILE_NAME));
+            // Resolves a URL source, and the Git sources of the manifest's `extends` chain.
+            let resolver = CommandGitResolver::new(project_root.join(".enozunu/cache"));
             let result = if source.starts_with("http://") || source.starts_with("https://") {
-                let resolver = CommandGitResolver::new(project_root.join(".enozunu/cache"));
                 let mut confirm = |spec: &enozunu::github_url::GitSourceSpec| {
                     enozunu::add_skill::prompt_git_source_confirmation(
                         &mut std::io::stdin().lock(),
@@ -138,7 +139,13 @@ fn main() -> ExitCode {
                         )]
                     })
                     .and_then(|cwd| {
-                        enozunu::add_skill::run_add_skill(&manifest_path, &skill_id, &source, &cwd)
+                        enozunu::add_skill::run_add_skill(
+                            &manifest_path,
+                            &skill_id,
+                            &source,
+                            &cwd,
+                            &resolver,
+                        )
                     })
             };
             result.map(|outcome| match outcome {
@@ -168,7 +175,16 @@ fn main() -> ExitCode {
             project_root,
         } => {
             let manifest_path = manifest.unwrap_or_else(|| project_root.join(MANIFEST_FILE_NAME));
-            enozunu::use_skill::run_use_skill(&manifest_path, &consumer, &skill_id, &whens).map(
+            // Only an `extends` chain with a Git source ever reaches the resolver.
+            let resolver = CommandGitResolver::new(project_root.join(".enozunu/cache"));
+            enozunu::use_skill::run_use_skill(
+                &manifest_path,
+                &consumer,
+                &skill_id,
+                &whens,
+                &resolver,
+            )
+            .map(
                 |outcome| match outcome {
                     enozunu::use_skill::UseSkillOutcome::Selected { appended_whens } => {
                         if appended_whens.is_empty() {
@@ -211,7 +227,9 @@ fn main() -> ExitCode {
             project_root,
         } => {
             let manifest_path = manifest.unwrap_or_else(|| project_root.join(MANIFEST_FILE_NAME));
-            enozunu::load_manifest(&manifest_path).map(|_| {
+            // Only an `extends` chain with a Git or Gist source ever reaches the resolver.
+            let resolver = CommandGitResolver::new(project_root.join(".enozunu/cache"));
+            enozunu::load_manifest(&manifest_path, &resolver).map(|_| {
                 println!("{} is valid", manifest_path.display());
             })
         }

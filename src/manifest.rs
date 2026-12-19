@@ -79,6 +79,8 @@ impl LayerId {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManifestLayer {
     pub id: LayerId,
+    /// The manifest this layer directly extends, if any; a manifest extends at most one.
+    pub extends: Option<ManifestReference>,
     pub provider: Provider,
     /// `None` when the layer declares no `consumer` block; the effective manifest still needs one from some layer.
     pub consumer: Option<Consumer>,
@@ -159,6 +161,38 @@ pub enum SourceReference {
     },
 }
 
+/// A source reference read as an Enozunu manifest: the target of an `extends` declaration.
+///
+/// The newtype adds no source kind and no field: `extends` reuses `SourceReference` together with its parser, resolvers, and lock semantics, and only records that the referenced file is read as a manifest.
+/// It is constructed only by the parser through `new`, which refuses a Gist reference that selects the revision root, so a manifest reference is always file-shaped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestReference(SourceReference);
+
+impl ManifestReference {
+    fn new(reference: SourceReference) -> Option<Self> {
+        match reference {
+            SourceReference::Gist {
+                selector: GistArtifactSelector::Root,
+                ..
+            } => None,
+            reference => Some(Self(reference)),
+        }
+    }
+
+    pub fn source(&self) -> &SourceReference {
+        &self.0
+    }
+}
+
+/// The root manifest a command was invoked on, split by whether it extends another manifest.
+#[derive(Debug)]
+pub enum RootManifest {
+    /// A manifest without `extends`, fully validated exactly as before inheritance existed.
+    Standalone(Manifest),
+    /// The root layer of an `extends` chain, still to be resolved and composed.
+    Extends(ManifestLayer),
+}
+
 /// A target AI that Enozunu materializes configuration for.
 ///
 /// Target AI is a closed domain type rather than a manifest string carried downstream, so native paths, the provenance `target_ai`, and CLI rendering all derive from the same validated value.
@@ -232,16 +266,37 @@ impl Consumer {
 ///
 /// Validation collects evidence rather than failing fast: a single run reports as many user-fixable errors as possible.
 /// A standalone manifest is a chain of one layer, so this is `parse_layer` followed by `compose` over that one layer.
+/// A manifest that declares `extends` is rejected here: resolving the chain needs the manifest's location and filesystem or network access, so callers load such a manifest from its file through the resolution layer instead.
 pub fn parse(text: &str) -> Result<Manifest, Vec<Diagnostic>> {
+    match parse_root(text)? {
+        RootManifest::Standalone(manifest) => Ok(manifest),
+        RootManifest::Extends(_) => Err(vec![Diagnostic::new(
+            DiagnosticCode::ManifestShape,
+            "manifest declares `extends`, which parsing text alone cannot resolve; load the manifest from its file so its chain can be resolved",
+        )]),
+    }
+}
+
+/// Parses the root manifest of a command.
+///
+/// A manifest without `extends` is validated completely, with exactly the diagnostics a standalone manifest has always produced. A manifest with `extends` is returned as its root layer once every layer-local rule passes; the rest of the chain is resolved and composed by the caller.
+pub fn parse_root(text: &str) -> Result<RootManifest, Vec<Diagnostic>> {
     let mut diags = Vec::new();
     let layer = parse_layer_collecting(text, LayerId::ROOT, &mut diags)?;
+    if layer.extends.is_some() {
+        return if diags.is_empty() {
+            Ok(RootManifest::Extends(layer))
+        } else {
+            Err(diags)
+        };
+    }
     let manifest = compose_collecting(
         vec![layer],
         &|_| unreachable!("a single-layer composition names no layer"),
         &mut diags,
     );
     if diags.is_empty() {
-        Ok(manifest)
+        Ok(RootManifest::Standalone(manifest))
     } else {
         Err(diags)
     }
@@ -283,6 +338,7 @@ fn parse_layer_collecting(
     check_config_version(root, diags);
 
     let children = root.children();
+    let extends = parse_extends(children, diags);
     let provider = children
         .and_then(|c| c.get("provider"))
         .map(|n| parse_provider(n, id, diags));
@@ -319,7 +375,7 @@ fn parse_layer_collecting(
     if let Some(children) = children {
         for node in children.nodes() {
             let name = node.name().value();
-            if name != "provider" && name != "consumer" {
+            if name != "provider" && name != "consumer" && name != "extends" {
                 diags.push(Diagnostic::new(
                     DiagnosticCode::ManifestShape,
                     format!("unknown block `{name}` under `enozunu`"),
@@ -330,8 +386,51 @@ fn parse_layer_collecting(
 
     Ok(ManifestLayer {
         id,
+        extends,
         provider: provider.unwrap_or_default(),
         consumer,
+    })
+}
+
+/// Parses the root-level `extends` declaration: at most one per manifest, with no argument or property and exactly one `git` / `local` / `gist` block.
+///
+/// The block is parsed by the shared source reference parser as a file-shaped reference, so `extends` accepts exactly the provider source contracts — `url` + one selector + `path`, `path`, or `id` + `revision` + `file` — and nothing manifest-specific.
+fn parse_extends(
+    children: Option<&KdlDocument>,
+    diags: &mut Vec<Diagnostic>,
+) -> Option<ManifestReference> {
+    let nodes: Vec<_> = children
+        .map(|c| {
+            c.nodes()
+                .iter()
+                .filter(|n| n.name().value() == "extends")
+                .collect()
+        })
+        .unwrap_or_default();
+    let node = match nodes.as_slice() {
+        [] => return None,
+        [node] => node,
+        _ => {
+            diags.push(Diagnostic::new(
+                DiagnosticCode::ManifestShape,
+                format!(
+                    "`extends` is declared {} times; a manifest extends at most one manifest",
+                    nodes.len()
+                ),
+            ));
+            return None;
+        }
+    };
+    if !node.entries().is_empty() {
+        diags.push(Diagnostic::new(
+            DiagnosticCode::ManifestShape,
+            "`extends` takes no argument or property; declare exactly one `git`, `local`, or `gist` block inside it",
+        ));
+        return None;
+    }
+    parse_source_reference(node, ReferenceShape::File, "`extends`", diags).map(|reference| {
+        ManifestReference::new(reference)
+            .expect("a file-shaped reference never selects a Gist root")
     })
 }
 
@@ -366,6 +465,8 @@ fn compose_collecting(
         codex: None,
     };
     let mut consumer_declared = false;
+    // The layer that first selected each (target, kind, name), so a repeated selection names the manifest it repeats.
+    let mut selected_in: Vec<(TargetAi, &str, String, LayerId)> = Vec::new();
 
     for layer in layers {
         let scope = LayerScope {
@@ -389,7 +490,34 @@ fn compose_collecting(
                 continue;
             };
             let slot = consumer.slot(ai);
-            validate_target_layer(&provider, ai, &target, slot.as_ref(), &scope, diags);
+            let selector = |kind: &str, name: &str| {
+                selected_in
+                    .iter()
+                    .find(|(a, k, n, _)| *a == ai && *k == kind && n == name)
+                    .map(|(.., id)| describe(*id))
+            };
+            validate_target_layer(
+                &provider,
+                ai,
+                &target,
+                slot.as_ref(),
+                &selector,
+                &scope,
+                diags,
+            );
+            let selections = target
+                .use_skills
+                .iter()
+                .map(|u| ("skill", &u.name))
+                .chain(target.use_agents.iter().map(|a| ("agent", a)));
+            for (kind, name) in selections {
+                if !selected_in
+                    .iter()
+                    .any(|(a, k, n, _)| *a == ai && *k == kind && n == name)
+                {
+                    selected_in.push((ai, kind, name.clone(), layer.id));
+                }
+            }
             merge_target(slot, target);
         }
     }
@@ -475,6 +603,7 @@ fn validate_target_layer(
     ai: TargetAi,
     layer: &TargetConsumer,
     inherited: Option<&TargetConsumer>,
+    selected_by: &dyn Fn(&str, &str) -> Option<String>,
     scope: &LayerScope,
     diags: &mut Vec<Diagnostic>,
 ) {
@@ -487,8 +616,6 @@ fn validate_target_layer(
     };
     let inherited_skill =
         |name: &str| inherited.is_some_and(|c| c.use_skills.iter().any(|u| u.name == name));
-    let inherited_agent =
-        |name: &str| inherited.is_some_and(|c| c.use_agents.iter().any(|a| a == name));
 
     let mut repeated = std::collections::BTreeSet::new();
     for usage in &layer.use_skills {
@@ -500,8 +627,10 @@ fn validate_target_layer(
                     "{prefix}`consumer.{target}` `use-skills` references `{name}`, which is not declared under `provider.skills`{declared_scope}"
                 ),
             ));
-        } else if inherited_skill(name) && repeated.insert(name) {
-            diags.push(repeated_selection(prefix, target, "skill", name));
+        } else if let Some(base) = selected_by("skill", name)
+            && repeated.insert(name)
+        {
+            diags.push(repeated_selection(prefix, target, "skill", name, &base));
         }
     }
     for (name, operations) in &layer.skill_overrides {
@@ -532,8 +661,10 @@ fn validate_target_layer(
                     "{prefix}`consumer.{target}` `use-agents` references `{name}`, which is not declared under `provider.agents`{declared_scope}"
                 ),
             ));
-        } else if inherited_agent(name) && repeated.insert(name) {
-            diags.push(repeated_selection(prefix, target, "agent", name));
+        } else if let Some(base) = selected_by("agent", name)
+            && repeated.insert(name)
+        {
+            diags.push(repeated_selection(prefix, target, "agent", name, &base));
         }
     }
 
@@ -552,11 +683,17 @@ fn validate_target_layer(
 }
 
 /// A selection repeated across layers: inside one manifest a repeat is a valid no-op (issue #60), but across manifests it would be a second claim on the same target path, so composition rejects it — with or without `when`.
-fn repeated_selection(prefix: &str, target: &str, kind: &str, name: &str) -> Diagnostic {
+fn repeated_selection(
+    prefix: &str,
+    target: &str,
+    kind: &str,
+    name: &str,
+    base: &str,
+) -> Diagnostic {
     Diagnostic::new(
         DiagnosticCode::ManifestShape,
         format!(
-            "{prefix}`consumer.{target}` selects {kind} `{name}`, which a manifest it extends already selects for `{target}`; `extends` composes additively, so a selection cannot be repeated across manifests"
+            "{prefix}`consumer.{target}` selects {kind} `{name}`, which {base}, a manifest it extends, already selects for `{target}`; `extends` composes additively, so a selection cannot be repeated across manifests"
         ),
     )
 }
@@ -4212,17 +4349,21 @@ enozunu config-version=1 {
 enozunu config-version=1 {
   provider {
     skills { skill "a" { local { path "skills/a" } } }
+    agents { agent "x" { local { path "agents/x.md" } } }
     instructions { claude { local { path "CLAUDE.base.md" } } }
   }
-  consumer { claude { use-skills "a" } }
+  consumer { claude { use-skills "a"; use-agents "x" } }
 }
 "#,
-            r#"enozunu config-version=1 { consumer { claude { use-skills "a" { when "again" } } } }"#,
+            // The middle layer selects nothing, so only the deepest layer may be named.
+            r#"enozunu config-version=1 { provider { agents { agent "y" { local { path "agents/y.md" } } } } }"#,
+            r#"enozunu config-version=1 { consumer { claude { use-skills "a" { when "again" }; use-agents "x" } } }"#,
         ]);
         assert_eq!(
             messages(result),
             [
-                "in layer 0: `consumer.claude` selects skill `a`, which a manifest it extends already selects for `claude`; `extends` composes additively, so a selection cannot be repeated across manifests"
+                "in layer 0: `consumer.claude` selects skill `a`, which layer 2, a manifest it extends, already selects for `claude`; `extends` composes additively, so a selection cannot be repeated across manifests",
+                "in layer 0: `consumer.claude` selects agent `x`, which layer 2, a manifest it extends, already selects for `claude`; `extends` composes additively, so a selection cannot be repeated across manifests",
             ]
         );
     }

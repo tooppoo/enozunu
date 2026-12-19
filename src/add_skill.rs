@@ -15,7 +15,7 @@ use crate::git::{GitRefLister, GitResolutionRequest, GitResolver};
 use crate::github_url::{GitSourceSpec, parse_github_skill_url, resolve_boundary};
 use crate::manifest::{self, SourceReference};
 use crate::manifest_edit::{
-    append_back, child_indent, child_mut, commit_edit, insert_front, kdl_string,
+    EditBase, append_back, child_indent, child_mut, commit_edit, insert_front, kdl_string,
     load_manifest_for_edit, parse_snippet_node,
 };
 
@@ -99,11 +99,16 @@ pub fn prompt_git_source_confirmation(
 /// `source` is a filesystem path to a Skill directory; a relative path resolves from
 /// `base_dir` (the process working directory), while the manifest records the path
 /// relative to the manifest's own directory, matching how `summon` resolves local sources.
+///
+/// `resolver` resolves the Git sources of the manifest's `extends` chain, if it declares one:
+/// whether the Skill is already declared is decided against the effective manifest, including
+/// what it inherits, while only the root manifest is edited.
 pub fn run_add_skill(
     manifest_path: &Path,
     skill_id: &str,
     source: &str,
     base_dir: &Path,
+    resolver: &dyn GitResolver,
 ) -> Result<AddSkillOutcome, Vec<Diagnostic>> {
     manifest::validate_name(skill_id, "skill").map_err(|d| vec![d])?;
 
@@ -118,7 +123,7 @@ pub fn run_add_skill(
         )]);
     }
 
-    let (text, parsed) = load_manifest_for_edit(manifest_path)?;
+    let base = load_manifest_for_edit(manifest_path, resolver)?;
 
     let source_abs = if Path::new(source).is_absolute() {
         PathBuf::from(source)
@@ -156,17 +161,31 @@ pub fn run_add_skill(
     manifest::validate_local_source_path(&rel_path, &format!("skill `{skill_id}`"))
         .map_err(|d| vec![d])?;
 
-    if let Some(existing) = parsed.provider.skills.iter().find(|d| d.name == skill_id) {
-        return if same_local_source(&existing.reference, &rel_path, &manifest_dir_canon) {
+    if let Some(existing) = base
+        .manifest
+        .provider
+        .skills
+        .iter()
+        .find(|d| d.name == skill_id)
+    {
+        // An inherited `local.path` resolves from the manifest that declared it, so the two
+        // sources are compared by location rather than by spelling.
+        let declaring = base.chain.layer(existing.declared_in);
+        return if same_local_source(
+            &existing.reference,
+            &declaring.local_base,
+            &rel_path,
+            &manifest_dir_canon,
+        ) {
             Ok(AddSkillOutcome::AlreadyDeclared)
         } else {
-            Err(conflict_error(skill_id, manifest_path))
+            Err(conflict_error(skill_id, manifest_path, existing, &base))
         };
     }
 
     commit_skill_edit(
         manifest_path,
-        &text,
+        base,
         skill_id,
         &NewReference::Local { path: &rel_path },
     )?;
@@ -191,7 +210,7 @@ pub fn run_add_skill_from_url(
     confirm: &mut dyn FnMut(&GitSourceSpec) -> Result<bool, Diagnostic>,
 ) -> Result<AddSkillOutcome, Vec<Diagnostic>> {
     manifest::validate_name(skill_id, "skill").map_err(|d| vec![d])?;
-    let (text, parsed) = load_manifest_for_edit(manifest_path)?;
+    let base = load_manifest_for_edit(manifest_path, resolver)?;
 
     let parsed_url = parse_github_skill_url(url).map_err(|d| vec![d])?;
 
@@ -200,7 +219,13 @@ pub fn run_add_skill_from_url(
     // repository (or a non-Git source) is a conflict offline, and only a same-repository URL
     // whose remainder does not match needs the remote's refs to settle no-op versus conflict
     // (a listing only — the repository is never fetched on either outcome).
-    if let Some(existing) = parsed.provider.skills.iter().find(|d| d.name == skill_id) {
+    if let Some(existing) = base
+        .manifest
+        .provider
+        .skills
+        .iter()
+        .find(|d| d.name == skill_id)
+    {
         return match &existing.reference {
             SourceReference::Git {
                 url: existing_url,
@@ -223,11 +248,11 @@ pub fn run_add_skill_from_url(
                     if same {
                         Ok(AddSkillOutcome::AlreadyDeclared)
                     } else {
-                        Err(conflict_error(skill_id, manifest_path))
+                        Err(conflict_error(skill_id, manifest_path, existing, &base))
                     }
                 }
             }
-            _ => Err(conflict_error(skill_id, manifest_path)),
+            _ => Err(conflict_error(skill_id, manifest_path, existing, &base)),
         };
     }
 
@@ -258,7 +283,7 @@ pub fn run_add_skill_from_url(
 
     commit_skill_edit(
         manifest_path,
-        &text,
+        base,
         skill_id,
         &NewReference::Git { spec: &spec },
     )?;
@@ -289,26 +314,40 @@ fn remainder_matches(selector: &crate::git::GitSelector, path: &str, remainder: 
     remainder.join("/") == expected
 }
 
-fn conflict_error(skill_id: &str, manifest_path: &Path) -> Vec<Diagnostic> {
-    vec![Diagnostic::new(
-        DiagnosticCode::DuplicateSourceName,
+fn conflict_error(
+    skill_id: &str,
+    manifest_path: &Path,
+    existing: &manifest::SourceDecl,
+    base: &EditBase<'_>,
+) -> Vec<Diagnostic> {
+    let message = if existing.declared_in == manifest::LayerId::ROOT {
         format!(
             "skill `{skill_id}` is already declared with a different source; edit {} directly if you mean to replace it",
             manifest_path.display()
-        ),
+        )
+    } else {
+        format!(
+            "skill `{skill_id}` is already declared with a different source in {}, which {} extends; `extends` composes additively, so an inherited declaration cannot be replaced",
+            base.chain.layer(existing.declared_in).display(),
+            manifest_path.display()
+        )
+    };
+    vec![Diagnostic::new(
+        DiagnosticCode::DuplicateSourceName,
+        message,
     )]
 }
 
 /// Inserts the declaration into a fresh syntax tree, re-validates, and replaces atomically.
 fn commit_skill_edit(
     manifest_path: &Path,
-    text: &str,
+    base: EditBase<'_>,
     skill_id: &str,
     reference: &NewReference<'_>,
 ) -> Result<(), Vec<Diagnostic>> {
     commit_edit(
         manifest_path,
-        text,
+        base,
         &format!("adding skill `{skill_id}`"),
         |doc| insert_skill(doc, skill_id, reference),
     )
@@ -372,19 +411,25 @@ fn check_skill_directory(abs: &Path, skill_id: &str, input: &str) -> Result<(), 
 /// differently spelled path to the same directory, so a re-run is a no-op instead of a conflict.
 fn same_local_source(
     existing: &SourceReference,
+    existing_base: &Path,
     rel_path: &str,
     manifest_dir_canon: &Path,
 ) -> bool {
     match existing {
         SourceReference::Local { path } => {
-            path == rel_path
-                || matches!(
-                    (
-                        manifest_dir_canon.join(path).canonicalize(),
-                        manifest_dir_canon.join(rel_path).canonicalize(),
-                    ),
-                    (Ok(a), Ok(b)) if a == b
-                )
+            let Ok(existing_base) = existing_base.canonicalize() else {
+                return false;
+            };
+            if existing_base == manifest_dir_canon && path == rel_path {
+                return true;
+            }
+            match (
+                existing_base.join(path).canonicalize(),
+                manifest_dir_canon.join(rel_path).canonicalize(),
+            ) {
+                (Ok(a), Ok(b)) => a == b,
+                _ => false,
+            }
         }
         _ => false,
     }
@@ -421,7 +466,7 @@ fn relative_path(from: &Path, to: &Path) -> Option<String> {
 /// order (`provider` before `consumer`, `skills` first under `provider`); the skill itself
 /// appends to the end of an existing `skills` block.
 fn insert_skill(doc: &mut KdlDocument, skill_id: &str, reference: &NewReference<'_>) {
-    // `manifest::parse` succeeded, so the document has exactly one root node.
+    // The manifest loaded successfully, so the document has exactly one root node.
     let root = &mut doc.nodes_mut()[0];
 
     let Some(provider) = child_mut(root, "provider") else {
@@ -488,6 +533,27 @@ fn provider_snippet(skill_id: &str, reference: &NewReference<'_>, indent: &str) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A resolver for manifests without a Git `extends` source, which never reach it.
+    pub(super) struct NoGit;
+
+    impl GitResolver for NoGit {
+        fn resolve(
+            &self,
+            request: &GitResolutionRequest,
+        ) -> Result<crate::git::ResolvedSource, crate::git::GitError> {
+            unreachable!("unexpected Git resolution of {}", request.url)
+        }
+    }
+
+    fn run_add_skill(
+        manifest_path: &Path,
+        skill_id: &str,
+        source: &str,
+        base_dir: &Path,
+    ) -> Result<AddSkillOutcome, Vec<Diagnostic>> {
+        super::run_add_skill(manifest_path, skill_id, source, base_dir, &NoGit)
+    }
     use std::fs;
 
     fn write_skill_dir(root: &Path, rel: &str) -> PathBuf {

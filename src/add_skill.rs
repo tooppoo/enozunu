@@ -153,7 +153,8 @@ pub fn run_add_skill(
             ),
         )]
     })?;
-    manifest::validate_local_source_path(&rel_path, "skill", skill_id).map_err(|d| vec![d])?;
+    manifest::validate_local_source_path(&rel_path, &format!("skill `{skill_id}`"))
+        .map_err(|d| vec![d])?;
 
     if let Some(existing) = parsed.provider.skills.iter().find(|d| d.name == skill_id) {
         return if same_local_source(&existing.reference, &rel_path, &manifest_dir_canon) {
@@ -234,7 +235,8 @@ pub fn run_add_skill_from_url(
         .list_refs(&parsed_url.repo_url)
         .map_err(|e| vec![crate::git_error_diagnostic(e)])?;
     let spec = resolve_boundary(&parsed_url, &refs).map_err(|d| vec![d])?;
-    manifest::validate_source_path(&spec.path, "skill", skill_id).map_err(|d| vec![d])?;
+    manifest::validate_source_path(&spec.path, &format!("skill `{skill_id}`"))
+        .map_err(|d| vec![d])?;
 
     // The resolved commit's content must satisfy the Skill source contract before the user is
     // even asked; a confirmation for a source summon would reject helps nobody.

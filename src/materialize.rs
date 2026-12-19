@@ -598,6 +598,7 @@ mod tests {
             target_ai: TargetAi::Claude,
             target_rel_path: target_rel_path(kind),
             skill_overrides: Vec::new(),
+            declared_in: crate::manifest::LayerId::ROOT,
         }
     }
 
@@ -611,6 +612,7 @@ mod tests {
             target_ai: TargetAi::Claude,
             target_rel_path: target_rel_path(kind),
             skill_overrides: Vec::new(),
+            declared_in: crate::manifest::LayerId::ROOT,
         }
     }
 
@@ -626,6 +628,7 @@ mod tests {
             target_ai: TargetAi::Claude,
             target_rel_path: target_rel_path(kind),
             skill_overrides: Vec::new(),
+            declared_in: crate::manifest::LayerId::ROOT,
         }
     }
 

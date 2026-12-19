@@ -4266,88 +4266,149 @@ enozunu config-version=1 {
         );
     }
 
-    /// Every reference a consumer layer can make: its name, the declaration it depends on (added under `provider`, or under `consumer.claude` when it is itself a selection), and the reference.
-    ///
-    /// Skill `a` is always declared in the deepest layer, so each case varies only the layer of the one declaration it depends on.
-    const LAYER_REFERENCES: [(&str, Declares, &str); 4] = [
-        (
-            "use-skills",
-            Declares::Provider(r#"skills { skill "b" { local { path "skills/b" } } }"#),
-            r#"use-skills "b""#,
-        ),
-        (
-            "use-agents",
-            Declares::Provider(r#"agents { agent "x" { local { path "agents/x.md" } } }"#),
-            r#"use-agents "x""#,
-        ),
-        (
-            "when",
-            Declares::Provider(r#"instructions { claude { local { path "CLAUDE.base.md" } } }"#),
-            r#"use-skills "a" { when "editing" }"#,
-        ),
-        (
-            "override-skill",
-            Declares::Selection(r#"use-skills "a""#),
-            r#"override-skill "a" { frontmatter "SKILL.md" { set "description" "d" } }"#,
-        ),
-    ];
+    /// Which layer of an `extends` chain may reference what another layer declares.
+    mod layer_references {
+        use super::{compose_chain, messages};
+        use Layer::{Base, Middle, Root};
+        use Outcome::{Accepted, Rejected};
 
-    #[derive(Clone, Copy)]
-    enum Declares {
-        Provider(&'static str),
-        Selection(&'static str),
-    }
+        /// A three-layer chain: `Root` extends `Middle`, which extends `Base`.
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Layer {
+            Base,
+            Middle,
+            Root,
+        }
 
-    #[test]
-    fn a_layer_may_reference_only_what_it_or_a_base_declares() {
-        const DEPTH: usize = 3;
-        for (kind, declaration, reference) in LAYER_REFERENCES {
-            // Indices run from the deepest base (0) to the root.
-            for declared_at in 0..DEPTH {
-                for referenced_at in 0..DEPTH {
-                    let texts: Vec<String> = (0..DEPTH)
-                        .map(|layer| {
-                            let mut provider = Vec::new();
-                            let mut claude = Vec::new();
-                            if layer == 0 {
-                                provider.push(r#"skills { skill "a" { local { path "skills/a" } } }"#);
-                            }
-                            if layer == declared_at {
-                                match declaration {
-                                    Declares::Provider(text) => provider.push(text),
-                                    Declares::Selection(text) => claude.push(text),
-                                }
-                            }
-                            if layer == referenced_at {
-                                claude.push(reference);
-                            }
-                            // Two `skills` blocks would be a layer-local error, so the deepest layer's are joined.
-                            let provider = provider.join("\n").replace("}\nskills {", "\n");
-                            format!(
-                                "enozunu config-version=1 {{\nprovider {{\n{provider}\n}}\nconsumer {{\nclaude {{\n{}\n}}\n}}\n}}",
-                                claude.join("\n")
-                            )
-                        })
-                        .collect();
-                    let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+        impl Layer {
+            /// In the order `compose_chain` takes them: the deepest base first.
+            const CHAIN: [Layer; 3] = [Base, Middle, Root];
 
-                    let result = compose_chain(&texts);
+            /// How a diagnostic names the layer: its distance from the root.
+            fn depth(self) -> usize {
+                match self {
+                    Base => 2,
+                    Middle => 1,
+                    Root => 0,
+                }
+            }
+        }
+
+        enum Outcome {
+            Accepted,
+            Rejected,
+        }
+
+        /// A reference is accepted in the layer that declares what it references or in any layer extending that one, never in a base of it.
+        ///
+        /// Three layers tell this apart from checking only the direct base (Base → Root would be rejected) and from checking against the whole composed chain (every row would be accepted).
+        const PLACEMENTS: [(Layer, Layer, Outcome); 9] = [
+            // (declared in, referenced in, outcome)
+            (Base, Base, Accepted),
+            (Base, Middle, Accepted),
+            (Base, Root, Accepted),
+            (Middle, Base, Rejected),
+            (Middle, Middle, Accepted),
+            (Middle, Root, Accepted),
+            (Root, Base, Rejected),
+            (Root, Middle, Rejected),
+            (Root, Root, Accepted),
+        ];
+
+        /// What a reference depends on, by where a layer writes it.
+        enum Declaration {
+            /// An entry under `provider.skills`.
+            Skill(&'static str),
+            /// A block under `provider` other than `skills`.
+            Provider(&'static str),
+            /// A selection under `consumer.claude`.
+            Selection(&'static str),
+        }
+
+        /// Every kind of reference a consumer layer can make, with the one declaration it depends on.
+        const REFERENCES: [(&str, Declaration, &str); 4] = [
+            (
+                "use-skills",
+                Declaration::Skill(r#"skill "b" { local { path "skills/b" } }"#),
+                r#"use-skills "b""#,
+            ),
+            (
+                "use-agents",
+                Declaration::Provider(r#"agents { agent "x" { local { path "agents/x.md" } } }"#),
+                r#"use-agents "x""#,
+            ),
+            (
+                "when",
+                Declaration::Provider(
+                    r#"instructions { claude { local { path "CLAUDE.base.md" } } }"#,
+                ),
+                r#"use-skills "a" { when "editing" }"#,
+            ),
+            (
+                "override-skill",
+                Declaration::Selection(r#"use-skills "a""#),
+                r#"override-skill "a" { frontmatter "SKILL.md" { set "description" "d" } }"#,
+            ),
+        ];
+
+        /// Skill `a`, which `when` and `override-skill` act on, is always declared in `Base`, so a case varies only where its one declaration sits.
+        const SKILL_A: &str = r#"skill "a" { local { path "skills/a" } }"#;
+
+        /// The manifest texts of a chain with `declaration` in `declared_in` and `reference` in `referenced_in`.
+        fn chain(
+            declaration: &Declaration,
+            reference: &'static str,
+            declared_in: Layer,
+            referenced_in: Layer,
+        ) -> Vec<String> {
+            Layer::CHAIN
+                .into_iter()
+                .map(|layer| {
+                    let (mut skills, mut provider, mut claude) = (Vec::new(), Vec::new(), Vec::new());
+                    if layer == Base {
+                        skills.push(SKILL_A);
+                    }
+                    if layer == declared_in {
+                        match *declaration {
+                            Declaration::Skill(text) => skills.push(text),
+                            Declaration::Provider(text) => provider.push(text),
+                            Declaration::Selection(text) => claude.push(text),
+                        }
+                    }
+                    if layer == referenced_in {
+                        claude.push(reference);
+                    }
+                    format!(
+                        "enozunu config-version=1 {{\nprovider {{\nskills {{\n{}\n}}\n{}\n}}\nconsumer {{\nclaude {{\n{}\n}}\n}}\n}}",
+                        skills.join("\n"),
+                        provider.join("\n"),
+                        claude.join("\n"),
+                    )
+                })
+                .collect()
+        }
+
+        #[test]
+        fn a_layer_may_reference_only_what_it_or_a_base_declares() {
+            for (kind, declaration, reference) in &REFERENCES {
+                for (declared_in, referenced_in, outcome) in PLACEMENTS {
+                    let texts = chain(declaration, reference, declared_in, referenced_in);
+                    let result =
+                        compose_chain(&texts.iter().map(String::as_str).collect::<Vec<_>>());
 
                     let case = format!(
-                        "{kind}: declared in layer index {declared_at}, referenced in layer index {referenced_at}"
+                        "{kind} declared in {declared_in:?}, referenced in {referenced_in:?}"
                     );
-                    if declared_at <= referenced_at {
-                        assert!(result.is_ok(), "{case}: {:?}", result.err());
-                    } else {
-                        // `compose_chain` names layers by their distance from the root.
-                        let referencing = DEPTH - 1 - referenced_at;
-                        let messages = messages(result);
-                        assert_eq!(messages.len(), 1, "{case}: {messages:?}");
-                        assert!(
-                            messages[0].starts_with(&format!("in layer {referencing}: ")),
-                            "{case}: {}",
-                            messages[0]
-                        );
+                    match outcome {
+                        Accepted => assert!(result.is_ok(), "{case}: {:?}", result.err()),
+                        Rejected => {
+                            assert!(result.is_err(), "{case}: accepted");
+                            // The error names the layer that made the reference.
+                            let messages = messages(result);
+                            assert_eq!(messages.len(), 1, "{case}: {messages:?}");
+                            let prefix = format!("in layer {}: ", referenced_in.depth());
+                            assert!(messages[0].starts_with(&prefix), "{case}: {}", messages[0]);
+                        }
                     }
                 }
             }

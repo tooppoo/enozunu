@@ -47,6 +47,14 @@ enozunu config-version=1 {
         }
       }
 
+      skill "rellog" {
+        git {
+          url "https://github.com/tooppoo/rellog"
+          branch "main"
+          path "skills/rellog"
+        }
+      }
+
       skill "grilling" {
         git {
           url "https://github.com/mattpocock/skills"
@@ -147,6 +155,10 @@ enozunu config-version=1 {
 
       use-skills "git-kura" {
         when "reviewing or changing files in a git-kura-managed repository"
+      }
+
+      use-skills "rellog" {
+        when "record changes, create release note or update CHANGELOG"
       }
 
       use-skills "cli-design" {

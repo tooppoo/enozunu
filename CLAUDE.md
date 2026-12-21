@@ -13,7 +13,7 @@
 - Prefer the smallest sufficient design and implementation. Avoid speculative complexity.
 - Reuse existing tools, Skills, and verification infrastructure before creating replacements.
 - Prefer structural and executable constraints over repeated instructions.
-- Preserve only knowledge that cannot reliably be recovered from authoritative artifacts: intent, rationale, external constraints, rejected alternatives, and unresolved decisions.
+- Preserve only currently applicable knowledge that cannot reliably be recovered from authoritative artifacts in living documentation.
 
 ## Verification
 
@@ -39,6 +39,7 @@
 
 - When requirements or consequential design decisions need clarification or stress-testing, always use the `grilling` skill.
 - When reviewing or changing files in a git-kura-managed repository, always use the `git-kura` skill.
+- When record changes, create release note or update CHANGELOG, always use the `rellog` skill.
 - When designing, modifying, or reviewing CLI interfaces, always use the `cli-design` skill.
 - When encountering useful or problematic behavior while using another Skill, or completing a task in which another Skill was used, always use the `cli-feedback` skill.
 - When verifying behavior governed by invariants, general properties, or stateful operation sequences, always use the `property-based-testing` skill.

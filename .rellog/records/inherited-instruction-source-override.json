@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "id": "inherited-instruction-source-override",
+  "revision": 1,
+  "intent": "Customize inherited root instructions for a project while retaining inherited Skill and agent usages.",
+  "outcome": "A manifest extending another manifest can explicitly replace an inherited Claude or Codex instruction source using override=#true. The replacement may use git, local, gist, or use-same-instruction; inherited usages and their when rules are preserved, inherited aliases retain their resolved source, and provenance records the replacement history. Replaced sources are resolved and locked only when still used by an effective declaration. Overrides require an inherited target and duplicate declarations without an explicit override remain errors.",
+  "sources": [
+    "issue:96",
+    "pr:97",
+    "commit:5b47006fa8b9b7505f98aea3368684c6a940e42e"
+  ],
+  "releases": {
+    "0.9.0": "included"
+  }
+}

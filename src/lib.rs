@@ -362,6 +362,14 @@ pub fn run_materialize(
             declared_in: chain
                 .uses_extends()
                 .then(|| chain.layer(entry.declared_in).origin.to_provenance()),
+            instruction_override_history: entry
+                .instruction_override_history
+                .iter()
+                .map(|step| provenance::InstructionOverride {
+                    replaced: chain.layer(step.replaced).origin.to_provenance(),
+                    replacement: chain.layer(step.replacement).origin.to_provenance(),
+                })
+                .collect(),
         });
         results.push(MaterializedEntry {
             source_name: entry.source_name.clone(),

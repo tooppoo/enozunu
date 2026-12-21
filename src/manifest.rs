@@ -117,6 +117,14 @@ impl InstructionsDecl {
 pub struct InstructionSource {
     pub reference: SourceReference,
     pub declared_in: LayerId,
+    override_inherited: bool,
+    pub override_history: Vec<InstructionOverride>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstructionOverride {
+    pub replaced: LayerId,
+    pub replacement: LayerId,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -338,11 +346,33 @@ fn parse_layer_collecting(
     };
 
     check_config_version(root, diags);
+    validate_override_locations(root, &mut Vec::new(), diags);
 
     let children = root.children();
     let extends_declared =
         children.is_some_and(|c| c.nodes().iter().any(|n| n.name().value() == "extends"));
     let extends = parse_extends(children, diags);
+    // Repeated provider blocks were historically ignored after the first.
+    // Instruction declarations must never disappear or bypass duplicate checks.
+    if let Some(children) = children {
+        let providers: Vec<_> = children
+            .nodes()
+            .iter()
+            .filter(|node| node.name().value() == "provider")
+            .collect();
+        if providers.len() > 1
+            && providers.iter().any(|provider| {
+                provider
+                    .children()
+                    .is_some_and(|blocks| blocks.get("instructions").is_some())
+            })
+        {
+            diags.push(Diagnostic::new(
+                DiagnosticCode::ManifestShape,
+                "multiple provider blocks with instruction declarations",
+            ));
+        }
+    }
     let provider = children
         .and_then(|c| c.get("provider"))
         .map(|n| parse_provider(n, id, diags));
@@ -399,6 +429,35 @@ fn parse_layer_collecting(
     ))
 }
 
+/// Reject this property even on nodes whose existing parsers ignore properties.
+fn validate_override_locations<'a>(
+    node: &'a KdlNode,
+    path: &mut Vec<&'a str>,
+    diags: &mut Vec<Diagnostic>,
+) {
+    path.push(node.name().value());
+    if node.get("override").is_some()
+        && !matches!(
+            path.as_slice(),
+            ["enozunu", "provider", "instructions", "claude" | "codex"]
+        )
+    {
+        diags.push(Diagnostic::new(
+            DiagnosticCode::ManifestShape,
+            format!(
+                "`override` is only supported on instruction targets; found on `{}`",
+                path.join(".")
+            ),
+        ));
+    }
+    if let Some(children) = node.children() {
+        for child in children.nodes() {
+            validate_override_locations(child, path, diags);
+        }
+    }
+    path.pop();
+}
+
 /// Parses the root-level `extends` declaration: at most one per manifest, with no argument or property and exactly one `git` / `local` / `gist` block.
 ///
 /// The block is parsed by the shared source reference parser as a file-shaped reference, so `extends` accepts exactly the provider source contracts — `url` + one selector + `path`, `path`, or `id` + `revision` + `file` — and nothing manifest-specific.
@@ -443,7 +502,7 @@ fn parse_extends(
 
 /// Composes manifest layers, ordered from the deepest base to the root, into the effective manifest.
 ///
-/// Composition is additive only: provider declarations and consumer selections concatenate from base to derived, and nothing can be overridden, removed, or redeclared — a repeated merge key is an error even when the content is identical.
+/// Composition is additive by default; instruction sources may explicitly replace an inherited source of the same target.
 /// References are validated per layer against what that layer and its bases declare, never against the final composition, so a base can never depend on a manifest that extends it.
 /// `describe` names a layer in diagnostics; it is only consulted for a chain of more than one layer.
 pub fn compose(
@@ -484,7 +543,7 @@ fn compose_collecting(
             },
             chain,
         };
-        merge_provider(&mut provider, layer.provider, describe, diags);
+        merge_provider(&mut provider, layer.provider, describe, &scope, diags);
         let Some(layer_consumer) = layer.consumer else {
             continue;
         };
@@ -550,13 +609,14 @@ struct LayerScope {
     chain: bool,
 }
 
-/// Appends one layer's provider declarations, rejecting any merge key an earlier layer already declared.
+/// Appends provider declarations and applies explicit instruction replacements.
 ///
 /// The merge key is the artifact kind plus its identity: the source name for Skills and agents, the target AI for instruction sources.
 fn merge_provider(
     provider: &mut Provider,
     layer: Provider,
     describe: &dyn Fn(LayerId) -> String,
+    scope: &LayerScope,
     diags: &mut Vec<Diagnostic>,
 ) {
     for (kind, pool, decls) in [
@@ -578,17 +638,30 @@ fn merge_provider(
     }
     let mut layer_instructions = layer.instructions;
     for ai in [TargetAi::Claude, TargetAi::Codex] {
-        let Some(source) = layer_instructions.slot(ai).take() else {
+        let Some(mut source) = layer_instructions.slot(ai).take() else {
             continue;
         };
         let slot = provider.instructions.slot(ai);
-        match slot {
-            Some(existing) => diags.push(redeclared(
+        match (source.override_inherited, slot.as_mut()) {
+            (true, Some(existing)) => {
+                source.override_history = std::mem::take(&mut existing.override_history);
+                source.override_history.push(InstructionOverride {
+                    replaced: existing.declared_in,
+                    replacement: source.declared_in,
+                });
+                source.override_inherited = false;
+                *slot = Some(source);
+            }
+            (true, None) => diags.push(Diagnostic::new(
+                DiagnosticCode::ManifestShape,
+                format!("{}`provider.instructions.{}` sets `override=#true` but has no inherited instruction source", scope.prefix, ai.as_str()),
+            )),
+            (false, Some(existing)) => diags.push(redeclared(
                 &format!("`provider.instructions.{}`", ai.as_str()),
                 describe(existing.declared_in),
                 describe(source.declared_in),
             )),
-            None => *slot = Some(source),
+            (false, None) => *slot = Some(source),
         }
     }
 }
@@ -803,6 +876,7 @@ enum InstructionDeclParsed {
 struct InstructionsParsed {
     claude: Option<InstructionDeclParsed>,
     codex: Option<InstructionDeclParsed>,
+    override_inherited: [bool; 2],
 }
 
 impl InstructionsParsed {
@@ -867,6 +941,21 @@ fn parse_instructions(
                     format!("`provider.instructions.{target}` is declared more than once"),
                 ));
                 continue;
+            }
+            let mut override_seen = false;
+            for entry in child.entries() {
+                match entry.name().map(|name| name.value()) {
+                    Some("same-as") => {} // preserve the migration diagnostic below
+                    Some("override") if !override_seen && entry.value().as_bool().is_some() => {
+                        override_seen = true;
+                        parsed.override_inherited[state_index(target_ai)] =
+                            entry.value().as_bool().expect("checked boolean");
+                    }
+                    _ => diags.push(Diagnostic::new(
+                        DiagnosticCode::ManifestShape,
+                        format!("`provider.instructions.{target}` accepts only the optional boolean property `override`, once"),
+                    )),
+                }
             }
             // The removed issue #53 alias form is detected by its `same-as` property and rejected with a migration hint rather than falling through to the normal-declaration shape errors, because released config-version=1 manifests used it (issue #68).
             let declaration = if child.get("same-as").is_some() {
@@ -970,6 +1059,8 @@ fn resolve_instructions(
             .map(|reference| InstructionSource {
                 reference,
                 declared_in: layer,
+                override_inherited: parsed.override_inherited[state_index(ai)],
+                override_history: Vec::new(),
             })
     };
     InstructionsDecl {

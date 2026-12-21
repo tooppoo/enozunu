@@ -625,6 +625,7 @@ mod tests {
             target_rel_path: target_rel_path(kind),
             skill_overrides: Vec::new(),
             declared_in: crate::manifest::LayerId::ROOT,
+            instruction_override_history: Vec::new(),
         }
     }
 
@@ -639,6 +640,7 @@ mod tests {
             target_rel_path: target_rel_path(kind),
             skill_overrides: Vec::new(),
             declared_in: crate::manifest::LayerId::ROOT,
+            instruction_override_history: Vec::new(),
         }
     }
 
@@ -655,6 +657,7 @@ mod tests {
             target_rel_path: target_rel_path(kind),
             skill_overrides: Vec::new(),
             declared_in: crate::manifest::LayerId::ROOT,
+            instruction_override_history: Vec::new(),
         }
     }
 

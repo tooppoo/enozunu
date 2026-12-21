@@ -23,13 +23,19 @@ A manifest declares at most one root-level `extends` holding exactly one `git`, 
 
 Each manifest is parsed as a layer with layer-local validation; a layer may be a fragment. Layers compose from the deepest base to the root manifest:
 
-- provider merge keys (`skill <name>`, `agent <name>`, `instruction claude|codex`) may be declared once per chain; a redeclaration is an error even when identical, naming both manifests
+- provider merge keys (`skill <name>`, `agent <name>`, `instruction claude|codex`) may be declared once per chain; a redeclaration is an error even when identical, naming both manifests, except for explicit instruction source replacement
 - consumer `use-skills` / `use-agents` concatenate in chain order, keeping every `when`
-- there is no override, removal, merge strategy, or implicit last-wins
+- instruction sources alone can be replaced explicitly, per issue #96; removal, generic merge strategies, and implicit last-wins are unsupported
 
 References are validated per layer against the providers declared in that layer and its bases, never only on the final composition, so a base cannot depend on a descendant. The effective manifest must declare `consumer`.
 
 Single inheritance only; transitive chains are allowed up to 32 edges; cycles are rejected by identity (`url` + resolved revision + `path` for Git, canonical path for local, `id` + `revision` + `file` for Gist).
+
+### Explicit instruction source replacement (#96)
+
+A derived layer can declare `override=#true` (KDL v2 boolean syntax) on an instruction target only when its ancestors already declare that target. Omission or `#false` keeps additive composition. Same-layer duplicates, missing inherited targets, misplaced properties, and non-boolean values are errors. The new source is resolved by the existing source parser, including layer-local `use-same-instruction`. An inherited alias remains bound to its original source even when the referenced target is replaced later.
+
+Composition keeps the replacing source and its declaring layer, with a base-first history of replaced and replacing layers. Provenance emits this as `instruction_override_history` on affected entries only. The resolver plans only effective sources, so unused replaced sources need no resolution or new lock entries. The existing lock cleanup policy continues to apply. Consumer usage, including `when` and order, is inherited as before. The same composition validates edits and summon and preserves layer-local validation boundaries.
 
 ### Instruction generation is unchanged
 

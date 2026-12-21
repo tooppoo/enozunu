@@ -38,6 +38,14 @@ pub struct ProvenanceEntry {
     /// It records where the declaration came from and never replaces `source`, which stays the source's own identity.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub declared_in: Option<ProvenanceSource>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub instruction_override_history: Vec<InstructionOverride>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct InstructionOverride {
+    pub replaced: ProvenanceSource,
+    pub replacement: ProvenanceSource,
 }
 
 #[derive(Debug, Serialize)]
@@ -140,6 +148,7 @@ mod tests {
                     target_path: ".claude/skills/demo".to_owned(),
                     overrides: None,
                     declared_in: None,
+                    instruction_override_history: Vec::new(),
                 },
                 ProvenanceEntry {
                     source_name: "local-demo".to_owned(),
@@ -152,6 +161,7 @@ mod tests {
                     target_path: ".claude/skills/local-demo".to_owned(),
                     overrides: None,
                     declared_in: None,
+                    instruction_override_history: Vec::new(),
                 },
             ],
         }

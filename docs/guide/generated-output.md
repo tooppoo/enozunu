@@ -210,6 +210,8 @@ When the root manifest uses [`extends`](manifest.md#inheriting-manifests-with-ex
 
 Each manifest is recorded in the same typed shape as a `source` object: `local` with `path` (as given) and `resolved_path`, `git` with `url`, `selector`, `path`, and `resolved_revision`, or `gist` with `id`, `revision`, and `file`. `declared_in` records where a declaration came from and never replaces `source`; a local source declared inside a Git or Gist manifest is traceable through both its `declared_in` remote manifest and its `source.resolved_path`. Instruction entries keep `kind: "instruction"` and the target node name as `source_name`. A run without `extends` records neither field.
 
+For an instruction source explicitly replaced by `override=#true`, the entry's `source` and `declared_in` identify the effective source and manifest. The additional `instruction_override_history` array lists each replacement in base-first order, with `replaced` and `replacement` objects identifying the two declaring manifests in the same typed shape as `manifest_chain`. Entries without replacements omit this array. Replaced sources do not need to be fetched to record the history, and only effective selected sources contribute new lock entries.
+
 ```json
 {
   "version": 1,

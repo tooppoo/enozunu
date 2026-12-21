@@ -7,7 +7,7 @@
         "type": "branch",
         "value": "main"
       },
-      "resolved_revision": "37a77f767cd0a409a746e00bff005f6a9166d218"
+      "resolved_revision": "6e5454d3122958dd6a90e7299668a37cf2440ec3"
     },
     {
       "url": "https://github.com/mattpocock/skills",
@@ -15,7 +15,7 @@
         "type": "branch",
         "value": "main"
       },
-      "resolved_revision": "349eb107553f051004ac8fb48323ba4e0e804193"
+      "resolved_revision": "6634aff3416b6cd9cc6ac825ab68349096ff35eb"
     },
     {
       "url": "https://github.com/tooppoo/catalog-agent-tools",
@@ -23,7 +23,7 @@
         "type": "branch",
         "value": "main"
       },
-      "resolved_revision": "4bf922b3f4aa2d885864b3be2652e0e97b12e60e"
+      "resolved_revision": "603a20b3e64c161e47740f22fc008c05bc194b82"
     },
     {
       "url": "https://github.com/tooppoo/git-kura",
@@ -32,6 +32,14 @@
         "value": "main"
       },
       "resolved_revision": "f0258c3258ba6f79eed6d78fc1ad266445feff79"
+    },
+    {
+      "url": "https://github.com/tooppoo/rellog",
+      "selector": {
+        "type": "branch",
+        "value": "main"
+      },
+      "resolved_revision": "1ba56e8a10b2d25089a67bd5f4a791671b1e4186"
     }
   ]
 }

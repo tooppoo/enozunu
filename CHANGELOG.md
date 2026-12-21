@@ -1,5 +1,15 @@
 # CHANGELOG
 
+## 0.9.0
+
+<!-- rellog:body:start -->
+### added
+
+#### cli
+
+Manifests using `extends` can explicitly replace an inherited Claude or Codex instruction source with `override=#true` on `provider.instructions.<target>`. The replacement supports `git`, `local`, `gist`, and `use-same-instruction`, preserves inherited Skill and agent usages including every `when` rule, and leaves previously resolved inherited aliases intact. Provenance records the instruction replacement history, and replaced sources are resolved and locked only if still used by an effective declaration. An override requires an inherited instruction for the same target; duplicate declarations without an explicit override remain errors.
+<!-- rellog:body:end -->
+
 ## 0.8.0
 
 ### added

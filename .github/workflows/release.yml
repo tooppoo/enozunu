@@ -16,10 +16,12 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - uses: tooppoo/rellog-actions/setup@2abfca180ea8f95dc3d77be64b25b4bc33a0b380 # 0.1.0
+      - uses: tooppoo/rellog-actions/setup@main
 
-      - name: Check release is ready
-        run: rellog ready ${{ github.ref_name }}
+      - name: Check release readiness
+        env:
+          RELEASE_ID: ${{ github.ref_name }}
+        run: rellog ready "$RELEASE_ID" --format json
 
   setup-artifacts:
     uses: tooppoo/github-release-workflows/.github/workflows/wf-cross-platform-build.yml@2626c49e07458c5f2c9a7e9c8e5d1f4bda38c29a # main
@@ -44,7 +46,7 @@ jobs:
           path: dist
 
       - name: Create GitHub Release
-        uses: tooppoo/rellog-actions/create-gh-release@2abfca180ea8f95dc3d77be64b25b4bc33a0b380 # 0.1.0
+        uses: tooppoo/rellog-actions/create-gh-release@main
         with:
           release-id: ${{ github.ref_name }}
           files: |

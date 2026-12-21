@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "release": "0.9.0",
+  "records": [
+    {
+      "id": "inherited-instruction-source-override",
+      "decision": "included",
+      "sha256": "b8f6680a6632efd91ac9aaed8485719a9045a7733fa46e54aa685cc84ad1fc85",
+      "consumed": true
+    }
+  ],
+  "noteSHA256": "a7440d2bd6df083e93c83898f4dfeb9dd8a0cbfb36db98cfc550dac01254ddda",
+  "retention": "consume"
+}

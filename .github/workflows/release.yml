@@ -16,7 +16,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - uses: tooppoo/rellog-actions/setup@main
+      - uses: tooppoo/rellog-actions/setup@7d20029c2ac898048d6580763978104963556b7d # main
 
       - name: Check release readiness
         env:
@@ -46,7 +46,7 @@ jobs:
           path: dist
 
       - name: Create GitHub Release
-        uses: tooppoo/rellog-actions/create-gh-release@main
+        uses: tooppoo/rellog-actions/create-gh-release@7d20029c2ac898048d6580763978104963556b7d # main
         with:
           release-id: ${{ github.ref_name }}
           files: |

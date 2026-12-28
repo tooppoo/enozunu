@@ -55,10 +55,10 @@ case "the first summon resolves the branch and creates the lock file" {
 
   assert {
     exit 0
-    stdout contains "created enozunu.lock.json"
-    file <".claude/skills/demo-skill/SKILL.md"> contains "Demo Skill OLD"
-    file <"enozunu.lock.json"> contains "\"type\": \"branch\""
-    file <"enozunu.lock.json"> contains "\"value\": \"main\""
+    stdout text contains "created enozunu.lock.json"
+    file <".claude/skills/demo-skill/SKILL.md"> text contains "Demo Skill OLD"
+    file <"enozunu.lock.json"> text contains "\"type\": \"branch\""
+    file <"enozunu.lock.json"> text contains "\"value\": \"main\""
   }
 }
 
@@ -80,7 +80,7 @@ case "summon stays on the locked commit until --update follows the branch" {
   $ enozunu summon
   assert {
     exit 0
-    file <".claude/skills/demo-skill/SKILL.md"> contains "Demo Skill OLD"
+    file <".claude/skills/demo-skill/SKILL.md"> text contains "Demo Skill OLD"
   }
 
   # Advance the branch so its head no longer matches the locked commit.
@@ -90,16 +90,16 @@ case "summon stays on the locked commit until --update follows the branch" {
   $ enozunu summon
   assert {
     exit 0
-    file <".claude/skills/demo-skill/SKILL.md"> contains "Demo Skill OLD"
+    file <".claude/skills/demo-skill/SKILL.md"> text contains "Demo Skill OLD"
     not {
-      file <".claude/skills/demo-skill/SKILL.md"> contains "Demo Skill NEW"
+      file <".claude/skills/demo-skill/SKILL.md"> text contains "Demo Skill NEW"
     }
   }
 
   $ enozunu summon --update
   assert {
     exit 0
-    stdout contains "updated enozunu.lock.json"
-    file <".claude/skills/demo-skill/SKILL.md"> contains "Demo Skill NEW"
+    stdout text contains "updated enozunu.lock.json"
+    file <".claude/skills/demo-skill/SKILL.md"> text contains "Demo Skill NEW"
   }
 }

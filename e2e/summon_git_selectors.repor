@@ -65,14 +65,14 @@ case "summon follows the branch head for a branch selector" {
   $ enozunu summon
   assert {
     exit 0
-    stdout contains "materialized"
+    stdout text contains "materialized"
     # A branch selector resolves the current head, so the newer commit wins.
-    file <".claude/skills/demo-skill/SKILL.md"> contains "Demo Skill NEW"
+    file <".claude/skills/demo-skill/SKILL.md"> text contains "Demo Skill NEW"
     not {
-      file <".claude/skills/demo-skill/SKILL.md"> contains "Demo Skill OLD"
+      file <".claude/skills/demo-skill/SKILL.md"> text contains "Demo Skill OLD"
     }
-    file <".enozunu/provenance.json"> contains "\"type\": \"branch\""
-    file <".enozunu/provenance.json"> contains "\"value\": \"main\""
+    file <".enozunu/provenance.json"> text contains "\"type\": \"branch\""
+    file <".enozunu/provenance.json"> text contains "\"value\": \"main\""
   }
 }
 
@@ -118,11 +118,11 @@ case "summon materializes the pinned revision, not the branch tip" {
   $ enozunu summon
   assert {
     exit 0
-    file <".claude/skills/demo-skill/SKILL.md"> contains "Demo Skill OLD"
+    file <".claude/skills/demo-skill/SKILL.md"> text contains "Demo Skill OLD"
     not {
-      file <".claude/skills/demo-skill/SKILL.md"> contains "Demo Skill NEW"
+      file <".claude/skills/demo-skill/SKILL.md"> text contains "Demo Skill NEW"
     }
-    file <".enozunu/provenance.json"> contains "\"type\": \"revision\""
+    file <".enozunu/provenance.json"> text contains "\"type\": \"revision\""
   }
 }
 
@@ -175,12 +175,12 @@ case "summon materializes the commit an annotated tag points at, not the branch 
   $ enozunu summon
   assert {
     exit 0
-    file <".claude/skills/demo-skill/SKILL.md"> contains "Demo Skill OLD"
+    file <".claude/skills/demo-skill/SKILL.md"> text contains "Demo Skill OLD"
     not {
-      file <".claude/skills/demo-skill/SKILL.md"> contains "Demo Skill NEW"
+      file <".claude/skills/demo-skill/SKILL.md"> text contains "Demo Skill NEW"
     }
-    file <".enozunu/provenance.json"> contains "\"type\": \"tag\""
-    file <".enozunu/provenance.json"> contains "\"value\": \"v1.0.0\""
+    file <".enozunu/provenance.json"> text contains "\"type\": \"tag\""
+    file <".enozunu/provenance.json"> text contains "\"value\": \"v1.0.0\""
   }
   # The recorded revision is the tagged commit, not the annotated tag object.
   # Asserted through a shell step because the expected id is only known at run time.
@@ -235,7 +235,7 @@ case "summon reports a tag that does not exist" {
     # `SOURCE_URL` clears manifest validation and fails at the resolver with the
     # same diagnostic this case asserts.
     not {
-      file <"enozunu.kdl"> contains "SOURCE_URL"
+      file <"enozunu.kdl"> text contains "SOURCE_URL"
     }
   }
   $ enozunu summon
@@ -243,7 +243,7 @@ case "summon reports a tag that does not exist" {
     exit 1
     # Classification is by diagnostic code, not message text: the failure is a
     # resolution-phase failure rather than a manifest error.
-    stderr contains "git-resolution"
+    stderr text contains "git-resolution"
     not {
       dir <".claude"> exists
     }
@@ -294,7 +294,7 @@ case "summon reports a revision that does not exist" {
     # `SOURCE_URL` clears manifest validation and fails at the resolver with the
     # same diagnostic this case asserts.
     not {
-      file <"enozunu.kdl"> contains "SOURCE_URL"
+      file <"enozunu.kdl"> text contains "SOURCE_URL"
     }
   }
   $ enozunu summon
@@ -302,7 +302,7 @@ case "summon reports a revision that does not exist" {
     exit 1
     # A well-formed commit id passes manifest validation, so the failure surfaces
     # from the resolver rather than as a manifest error.
-    stderr contains "git-resolution"
+    stderr text contains "git-resolution"
     not {
       dir <".claude"> exists
     }

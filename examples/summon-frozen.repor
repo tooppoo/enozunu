@@ -44,7 +44,7 @@ case "summon --frozen fails when the lock file is missing" {
 
   assert {
     exit 1
-    stderr contains "lock-out-of-date"
+    stderr text contains "lock-out-of-date"
     not {
       dir <".claude"> exists
     }

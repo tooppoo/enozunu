@@ -64,10 +64,10 @@ case "summon creates the lock file and records the resolved branch commit" {
   $ enozunu summon
   assert {
     exit 0
-    stdout contains "created enozunu.lock.json"
-    file <"enozunu.lock.json"> contains "\"version\": 1"
-    file <"enozunu.lock.json"> contains "\"type\": \"branch\""
-    file <"enozunu.lock.json"> contains "\"value\": \"main\""
+    stdout text contains "created enozunu.lock.json"
+    file <"enozunu.lock.json"> text contains "\"version\": 1"
+    file <"enozunu.lock.json"> text contains "\"type\": \"branch\""
+    file <"enozunu.lock.json"> text contains "\"value\": \"main\""
   }
   # The recorded revision is the resolved branch head. Asserted through a shell
   # step because the expected id is only known at run time.
@@ -88,7 +88,7 @@ case "a second summon stays on the locked commit while the branch advances" {
   $ enozunu summon
   assert {
     exit 0
-    file <".claude/skills/demo-skill/SKILL.md"> contains "Demo Skill OLD"
+    file <".claude/skills/demo-skill/SKILL.md"> text contains "Demo Skill OLD"
   }
   # Advance the branch so the head no longer matches the locked commit.
   $ sed -i 's/Demo Skill OLD/Demo Skill NEW/' source-repo/skills/demo-skill/SKILL.md
@@ -98,12 +98,12 @@ case "a second summon stays on the locked commit while the branch advances" {
     exit 0
     # The branch moved, but the default run materializes the locked commit and
     # leaves the lock file alone.
-    file <".claude/skills/demo-skill/SKILL.md"> contains "Demo Skill OLD"
+    file <".claude/skills/demo-skill/SKILL.md"> text contains "Demo Skill OLD"
     not {
-      file <".claude/skills/demo-skill/SKILL.md"> contains "Demo Skill NEW"
+      file <".claude/skills/demo-skill/SKILL.md"> text contains "Demo Skill NEW"
     }
     not {
-      stdout contains "updated enozunu.lock.json"
+      stdout text contains "updated enozunu.lock.json"
     }
   }
   # Provenance reports the locked commit — the pre-advance head — as what this
@@ -124,18 +124,18 @@ case "summon --update follows the branch and rewrites the lock" {
   $ enozunu summon
   assert {
     exit 0
-    file <".claude/skills/demo-skill/SKILL.md"> contains "Demo Skill OLD"
+    file <".claude/skills/demo-skill/SKILL.md"> text contains "Demo Skill OLD"
   }
   $ sed -i 's/Demo Skill OLD/Demo Skill NEW/' source-repo/skills/demo-skill/SKILL.md
   $ GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -C source-repo commit --quiet -am new
   $ enozunu summon --update
   assert {
     exit 0
-    stdout contains "updated enozunu.lock.json"
+    stdout text contains "updated enozunu.lock.json"
     # An update run re-resolves the branch, so the new head wins.
-    file <".claude/skills/demo-skill/SKILL.md"> contains "Demo Skill NEW"
+    file <".claude/skills/demo-skill/SKILL.md"> text contains "Demo Skill NEW"
     not {
-      file <".claude/skills/demo-skill/SKILL.md"> contains "Demo Skill OLD"
+      file <".claude/skills/demo-skill/SKILL.md"> text contains "Demo Skill OLD"
     }
   }
   # The rewritten lock records the advanced head.
@@ -209,13 +209,13 @@ case "summon locks only mutable git sources" {
     exit 0
     # Only the branch and tag selectors are locked; the revision pin and the
     # local source stay out.
-    file <"enozunu.lock.json"> contains "\"type\": \"branch\""
-    file <"enozunu.lock.json"> contains "\"type\": \"tag\""
+    file <"enozunu.lock.json"> text contains "\"type\": \"branch\""
+    file <"enozunu.lock.json"> text contains "\"type\": \"tag\""
     not {
-      file <"enozunu.lock.json"> contains "\"type\": \"revision\""
+      file <"enozunu.lock.json"> text contains "\"type\": \"revision\""
     }
     not {
-      file <"enozunu.lock.json"> contains "local"
+      file <"enozunu.lock.json"> text contains "local"
     }
   }
 }
@@ -253,8 +253,8 @@ case "a manifest without mutable sources writes an empty lock" {
     exit 0
     # The lock is written uniformly, so a later frozen run has a record to
     # check against.
-    stdout contains "created enozunu.lock.json"
-    file <"enozunu.lock.json"> contains "\"entries\": []"
+    stdout text contains "created enozunu.lock.json"
+    file <"enozunu.lock.json"> text contains "\"entries\": []"
   }
 }
 
@@ -297,7 +297,7 @@ case "removing a source prunes its lock entry" {
   $ enozunu summon
   assert {
     exit 0
-    file <"enozunu.lock.json"> contains "\"value\": \"other\""
+    file <"enozunu.lock.json"> text contains "\"value\": \"other\""
   }
   # Drop the `other` source; the next run rebuilds the lock from what actually
   # resolves, so the removed source's entry disappears.
@@ -326,10 +326,10 @@ case "removing a source prunes its lock entry" {
   $ enozunu summon
   assert {
     exit 0
-    stdout contains "updated enozunu.lock.json"
-    file <"enozunu.lock.json"> contains "\"value\": \"main\""
+    stdout text contains "updated enozunu.lock.json"
+    file <"enozunu.lock.json"> text contains "\"value\": \"main\""
     not {
-      file <"enozunu.lock.json"> contains "\"value\": \"other\""
+      file <"enozunu.lock.json"> text contains "\"value\": \"other\""
     }
   }
 }
@@ -378,10 +378,10 @@ case "changing a selector resolves fresh and replaces the lock entry" {
     exit 0
     # The new selector has no lock entry, so it resolves fresh even in the
     # default mode, and the old selector's entry is gone.
-    file <".claude/skills/demo-skill/SKILL.md"> contains "Demo Skill OTHER"
-    file <"enozunu.lock.json"> contains "\"value\": \"other\""
+    file <".claude/skills/demo-skill/SKILL.md"> text contains "Demo Skill OTHER"
+    file <"enozunu.lock.json"> text contains "\"value\": \"other\""
     not {
-      file <"enozunu.lock.json"> contains "\"value\": \"main\""
+      file <"enozunu.lock.json"> text contains "\"value\": \"main\""
     }
   }
 }
@@ -418,7 +418,7 @@ case "follows tag moves across runs with update" {
   $ enozunu summon
   assert {
     exit 0
-    file <".claude/skills/demo-skill/SKILL.md"> contains "Demo Skill OLD"
+    file <".claude/skills/demo-skill/SKILL.md"> text contains "Demo Skill OLD"
   }
   # Force-move the tag to a new commit. The default run holds the recorded
   # commit; following a moved tag is an explicit update decision.
@@ -428,12 +428,12 @@ case "follows tag moves across runs with update" {
   $ enozunu summon
   assert {
     exit 0
-    file <".claude/skills/demo-skill/SKILL.md"> contains "Demo Skill OLD"
+    file <".claude/skills/demo-skill/SKILL.md"> text contains "Demo Skill OLD"
   }
   $ enozunu summon --update
   assert {
     exit 0
-    file <".claude/skills/demo-skill/SKILL.md"> contains "Demo Skill NEW"
+    file <".claude/skills/demo-skill/SKILL.md"> text contains "Demo Skill NEW"
   }
 }
 
@@ -450,13 +450,13 @@ case "summon --frozen fails when the lock file is missing" {
   assert {
     exit 0
     not {
-      file <"enozunu.kdl"> contains "SOURCE_URL"
+      file <"enozunu.kdl"> text contains "SOURCE_URL"
     }
   }
   $ enozunu summon --frozen
   assert {
     exit 1
-    stderr contains "lock-out-of-date"
+    stderr text contains "lock-out-of-date"
     # A failed frozen run materializes nothing and never creates the lock it
     # reported missing.
     not {
@@ -501,7 +501,7 @@ case "summon --frozen fails without a lock file even without mutable sources" {
   $ enozunu summon --frozen
   assert {
     exit 1
-    stderr contains "lock-out-of-date"
+    stderr text contains "lock-out-of-date"
   }
   # Once a normal run has written the (empty) lock, the same frozen run passes.
   $ enozunu summon
@@ -559,8 +559,8 @@ case "summon --frozen fails when a mutable source is unlocked" {
   $ enozunu summon --frozen
   assert {
     exit 1
-    stderr contains "lock-out-of-date"
-    stderr contains "has no entry"
+    stderr text contains "lock-out-of-date"
+    stderr text contains "has no entry"
   }
 }
 
@@ -583,15 +583,15 @@ case "summon --frozen materializes from the lock without writing it" {
     exit 0
     # The frozen run materializes the locked commit and announces no lock
     # change, because it never writes the file.
-    file <".claude/skills/demo-skill/SKILL.md"> contains "Demo Skill OLD"
+    file <".claude/skills/demo-skill/SKILL.md"> text contains "Demo Skill OLD"
     not {
-      file <".claude/skills/demo-skill/SKILL.md"> contains "Demo Skill NEW"
+      file <".claude/skills/demo-skill/SKILL.md"> text contains "Demo Skill NEW"
     }
     not {
-      stdout contains "created enozunu.lock.json"
+      stdout text contains "created enozunu.lock.json"
     }
     not {
-      stdout contains "updated enozunu.lock.json"
+      stdout text contains "updated enozunu.lock.json"
     }
   }
   $ cmp -s enozunu.lock.json lock.before
@@ -613,13 +613,13 @@ case "a corrupt lock file fails before materializing" {
   $ enozunu summon
   assert {
     exit 1
-    stderr contains "lock-parse"
+    stderr text contains "lock-parse"
     not {
       dir <".claude"> exists
     }
     # The corrupt file survives untouched for inspection instead of being
     # clobbered.
-    file <"enozunu.lock.json"> contains "not json"
+    file <"enozunu.lock.json"> text contains "not json"
   }
 }
 
@@ -648,7 +648,7 @@ case "an unreachable locked revision suggests summon --update" {
   $ enozunu summon
   assert {
     exit 1
-    stderr contains "git-resolution"
-    stderr contains "enozunu summon --update"
+    stderr text contains "git-resolution"
+    stderr text contains "enozunu summon --update"
   }
 }

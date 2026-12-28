@@ -21,7 +21,7 @@ ai-setup: build-release
 # regenerate examples/README.md from the example scenarios
 [group('docs')]
 examples-gen:
-  reportage docs-reportage 'examples/**/*.repor' \
+  reportage docs 'examples/**/*.repor' \
     --out-dir examples \
     --index-file-name README.md \
     --format markdown \
@@ -35,7 +35,7 @@ examples-check:
   set -eu
   tmp=$(mktemp -d)
   trap 'rm -rf "$tmp"' EXIT
-  reportage docs-reportage 'examples/**/*.repor' \
+  reportage docs 'examples/**/*.repor' \
     --out-dir "$tmp" \
     --index-file-name README.md \
     --format markdown \

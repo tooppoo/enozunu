@@ -16,7 +16,7 @@ build-release:
 [group('ai')]
 ai-setup: build-release
   target/release/enozunu summon
-  git kura tools install --all
+  git kura tools install pre-commit
 
 # regenerate examples/README.md from the example scenarios
 [group('docs')]

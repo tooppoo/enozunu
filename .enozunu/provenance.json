@@ -102,13 +102,13 @@
       "kind": "skill",
       "source": {
         "type": "git",
-        "url": "https://github.com/tooppoo/catalog-agent-tools",
+        "url": "https://github.com/tooppoo/reportage",
         "selector": {
           "type": "branch",
           "value": "main"
         },
-        "path": "common/skills/reportage",
-        "resolved_revision": "603a20b3e64c161e47740f22fc008c05bc194b82"
+        "path": "ai/skills/reportage",
+        "resolved_revision": "4c573816a8da61fe9edf283af558004025c1a619"
       },
       "target_ai": "claude",
       "target_path": ".claude/skills/reportage"
@@ -470,13 +470,13 @@
       "kind": "skill",
       "source": {
         "type": "git",
-        "url": "https://github.com/tooppoo/catalog-agent-tools",
+        "url": "https://github.com/tooppoo/reportage",
         "selector": {
           "type": "branch",
           "value": "main"
         },
-        "path": "common/skills/reportage",
-        "resolved_revision": "603a20b3e64c161e47740f22fc008c05bc194b82"
+        "path": "ai/skills/reportage",
+        "resolved_revision": "4c573816a8da61fe9edf283af558004025c1a619"
       },
       "target_ai": "codex",
       "target_path": ".agents/skills/reportage"

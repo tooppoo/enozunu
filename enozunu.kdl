@@ -33,9 +33,9 @@ enozunu config-version=1 {
 
       skill "reportage" {
         git {
-          url "https://github.com/tooppoo/catalog-agent-tools"
+          url "https://github.com/tooppoo/reportage"
           branch "main"
-          path "common/skills/reportage"
+          path "ai/skills/reportage"
         }
       }
 

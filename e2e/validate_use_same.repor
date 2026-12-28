@@ -23,7 +23,7 @@ case "validate rejects the removed use-skills same-as alias with a migration hin
     exit 1
     # The removed issue #53 alias must fail with the migration target, not a
     # generic shape error, so released manifests get an actionable message.
-    stderr contains "`use-skills same-as` under `consumer.claude` is no longer supported; use `use-same-skills \"<target>\"` instead"
+    stderr text contains "`use-skills same-as` under `consumer.claude` is no longer supported; use `use-same-skills \"<target>\"` instead"
   }
 }
 
@@ -49,7 +49,7 @@ case "validate rejects the removed instruction same-as alias with a migration hi
     exit 1
     # The removed issue #53 alias must fail with the migration target, not a
     # generic shape error, so released manifests get an actionable message.
-    stderr contains "`provider.instructions.codex` `same-as` is no longer supported; declare `use-same-instruction \"<target>\"` inside the target block instead"
+    stderr text contains "`provider.instructions.codex` `same-as` is no longer supported; declare `use-same-instruction \"<target>\"` inside the target block instead"
   }
 }
 
@@ -69,7 +69,7 @@ case "validate rejects use-same-skills referencing an undeclared consumer" {
     # Pin the referencing node and the referenced consumer target, so the
     # case cannot pass on the legacy same-as diagnostic or an unrelated
     # "is not declared" message.
-    stderr contains "`use-same-skills` references `consumer.claude`, but `consumer.claude` is not declared"
+    stderr text contains "`use-same-skills` references `consumer.claude`, but `consumer.claude` is not declared"
   }
 }
 
@@ -86,7 +86,7 @@ case "validate rejects a self-referential use-same-skills" {
   $ enozunu validate
   assert {
     exit 1
-    stderr contains "`use-same-skills` under `consumer.claude` must not reference itself"
+    stderr text contains "`use-same-skills` under `consumer.claude` must not reference itself"
   }
 }
 
@@ -106,7 +106,7 @@ case "validate rejects a use-same-skills reference cycle" {
   $ enozunu validate
   assert {
     exit 1
-    stderr contains "forms a reference cycle"
+    stderr text contains "forms a reference cycle"
   }
 }
 
@@ -123,7 +123,7 @@ case "validate rejects use-same-skills naming an unsupported target" {
   $ enozunu validate
   assert {
     exit 1
-    stderr contains "references unsupported target `gemini`"
+    stderr text contains "references unsupported target `gemini`"
   }
 }
 
@@ -140,7 +140,7 @@ case "validate rejects a use-same-skills node with a malformed shape" {
   $ enozunu validate
   assert {
     exit 1
-    stderr contains "`use-same-skills` under `consumer.claude` must have exactly one target argument"
+    stderr text contains "`use-same-skills` under `consumer.claude` must have exactly one target argument"
   }
 }
 
@@ -157,7 +157,7 @@ case "validate rejects use-same-agents referencing an undeclared consumer" {
   $ enozunu validate
   assert {
     exit 1
-    stderr contains "`use-same-agents` references `consumer.claude`, but `consumer.claude` is not declared"
+    stderr text contains "`use-same-agents` references `consumer.claude`, but `consumer.claude` is not declared"
   }
 }
 
@@ -177,7 +177,7 @@ case "validate rejects a use-same-agents reference cycle" {
   $ enozunu validate
   assert {
     exit 1
-    stderr contains "forms a reference cycle"
+    stderr text contains "forms a reference cycle"
   }
 }
 
@@ -199,7 +199,7 @@ case "validate rejects use-same-instruction referencing an undeclared target" {
   $ enozunu validate
   assert {
     exit 1
-    stderr contains "`provider.instructions.codex` `use-same-instruction` references `provider.instructions.claude`, which is not declared"
+    stderr text contains "`provider.instructions.codex` `use-same-instruction` references `provider.instructions.claude`, which is not declared"
   }
 }
 
@@ -221,7 +221,7 @@ case "validate rejects a self-referential use-same-instruction" {
   $ enozunu validate
   assert {
     exit 1
-    stderr contains "`use-same-instruction` under `provider.instructions.claude` must not reference itself"
+    stderr text contains "`use-same-instruction` under `provider.instructions.claude` must not reference itself"
   }
 }
 
@@ -246,7 +246,7 @@ case "validate rejects a use-same-instruction reference cycle" {
   $ enozunu validate
   assert {
     exit 1
-    stderr contains "forms a reference cycle"
+    stderr text contains "forms a reference cycle"
   }
 }
 
@@ -273,7 +273,7 @@ case "validate rejects multiple use-same-instruction nodes in one target" {
   $ enozunu validate
   assert {
     exit 1
-    stderr contains "at most one is allowed"
+    stderr text contains "at most one is allowed"
   }
 }
 
@@ -300,6 +300,6 @@ case "validate rejects combining use-same-instruction with a source reference bl
   $ enozunu validate
   assert {
     exit 1
-    stderr contains "must not combine `use-same-instruction` with a source reference block"
+    stderr text contains "must not combine `use-same-instruction` with a source reference block"
   }
 }

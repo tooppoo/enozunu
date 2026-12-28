@@ -36,8 +36,8 @@ case "summon materializes a local skill source" {
   $ enozunu summon
   assert {
     exit 0
-    stdout contains "materialized"
-    file <".claude/skills/demo-skill/SKILL.md"> contains "demo skill for the summon happy path"
-    file <".enozunu/provenance.json"> contains "demo-skill"
+    stdout text contains "materialized"
+    file <".claude/skills/demo-skill/SKILL.md"> text contains "demo skill for the summon happy path"
+    file <".enozunu/provenance.json"> text contains "demo-skill"
   }
 }

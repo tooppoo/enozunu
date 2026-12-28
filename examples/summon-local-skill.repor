@@ -42,8 +42,8 @@ case "summon materializes a local skill into the Claude-native path" {
 
   assert {
     exit 0
-    stdout contains "materialized"
-    file <".claude/skills/demo-skill/SKILL.md"> contains "demo skill materialized from a local source"
-    file <".enozunu/provenance.json"> contains "demo-skill"
+    stdout text contains "materialized"
+    file <".claude/skills/demo-skill/SKILL.md"> text contains "demo skill materialized from a local source"
+    file <".enozunu/provenance.json"> text contains "demo-skill"
   }
 }

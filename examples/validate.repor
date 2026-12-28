@@ -15,7 +15,7 @@ case "validate accepts a freshly initialized manifest" {
 
   assert {
     exit 0
-    stdout contains "is valid"
+    stdout text contains "is valid"
   }
 }
 
@@ -30,6 +30,6 @@ case "validate reports a missing manifest" {
 
   assert {
     exit 1
-    stderr contains "failed to read ./enozunu.kdl"
+    stderr text contains "failed to read ./enozunu.kdl"
   }
 }

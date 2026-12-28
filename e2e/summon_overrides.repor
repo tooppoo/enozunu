@@ -46,7 +46,7 @@ case "summon applies frontmatter overrides only to the declaring consumer and re
   $ enozunu summon
   assert {
     exit 0
-    file <".claude/skills/demo/SKILL.md"> text_equals ```
+    file <".claude/skills/demo/SKILL.md"> text equals ```
       ---
       name: demo
       description: Consumer description
@@ -55,23 +55,23 @@ case "summon applies frontmatter overrides only to the declaring consumer and re
       ---
       # Original body
       ```
-    file <".agents/skills/demo/SKILL.md"> contents_equals <"original.md">
-    file <"source/SKILL.md"> contents_equals <"original.md">
-    file <".claude/skills/demo/helper.txt"> contents_equals <"source/helper.txt">
-    file <".agents/skills/demo/helper.txt"> contents_equals <"source/helper.txt">
-    file <".enozunu/provenance.json"> contains "\"operation\": \"remove\""
-    file <".enozunu/provenance.json"> contains "\"value\": false"
-    file <".enozunu/provenance.json"> contains "\"type\": \"absent\""
+    file <".agents/skills/demo/SKILL.md"> bytes equals <"original.md">
+    file <"source/SKILL.md"> bytes equals <"original.md">
+    file <".claude/skills/demo/helper.txt"> bytes equals <"source/helper.txt">
+    file <".agents/skills/demo/helper.txt"> bytes equals <"source/helper.txt">
+    file <".enozunu/provenance.json"> text contains "\"operation\": \"remove\""
+    file <".enozunu/provenance.json"> text contains "\"value\": false"
+    file <".enozunu/provenance.json"> text contains "\"type\": \"absent\""
   }
   $ cp .claude/skills/demo/SKILL.md generated.md && cp .enozunu/provenance.json provenance-before.json && cp enozunu.lock.json lock-before.json
   assert { exit 0 }
   $ enozunu summon --frozen
   assert {
     exit 0
-    file <".claude/skills/demo/SKILL.md"> contents_equals <"generated.md">
-    file <".enozunu/provenance.json"> contents_equals <"provenance-before.json">
-    file <"enozunu.lock.json"> contents_equals <"lock-before.json">
-    file <"source/SKILL.md"> contents_equals <"original.md">
+    file <".claude/skills/demo/SKILL.md"> bytes equals <"generated.md">
+    file <".enozunu/provenance.json"> bytes equals <"provenance-before.json">
+    file <"enozunu.lock.json"> bytes equals <"lock-before.json">
+    file <"source/SKILL.md"> bytes equals <"original.md">
   }
 }
 
@@ -85,24 +85,24 @@ case "an upstream value change or ambiguous YAML fails before replacing any exis
   $ enozunu summon --frozen
   assert {
     exit 1
-    stderr contains "consumer.claude"
-    stderr contains "SKILL.md"
-    stderr contains "source expectation"
-    file <".claude/skills/demo/SKILL.md"> contents_equals <"claude-before.md">
-    file <".agents/skills/demo/SKILL.md"> contents_equals <"codex-before.md">
-    file <".enozunu/provenance.json"> contents_equals <"provenance-before.json">
-    file <"enozunu.lock.json"> contents_equals <"lock-before.json">
+    stderr text contains "consumer.claude"
+    stderr text contains "SKILL.md"
+    stderr text contains "source expectation"
+    file <".claude/skills/demo/SKILL.md"> bytes equals <"claude-before.md">
+    file <".agents/skills/demo/SKILL.md"> bytes equals <"codex-before.md">
+    file <".enozunu/provenance.json"> bytes equals <"provenance-before.json">
+    file <"enozunu.lock.json"> bytes equals <"lock-before.json">
   }
   $ printf '%s\n' '---' 'flag: true' 'flag: false' '---' > source/SKILL.md
   assert { exit 0 }
   $ enozunu summon
   assert {
     exit 1
-    stderr contains "invalid YAML"
-    file <".claude/skills/demo/SKILL.md"> contents_equals <"claude-before.md">
-    file <".agents/skills/demo/SKILL.md"> contents_equals <"codex-before.md">
-    file <".enozunu/provenance.json"> contents_equals <"provenance-before.json">
-    file <"enozunu.lock.json"> contents_equals <"lock-before.json">
+    stderr text contains "invalid YAML"
+    file <".claude/skills/demo/SKILL.md"> bytes equals <"claude-before.md">
+    file <".agents/skills/demo/SKILL.md"> bytes equals <"codex-before.md">
+    file <".enozunu/provenance.json"> bytes equals <"provenance-before.json">
+    file <"enozunu.lock.json"> bytes equals <"lock-before.json">
   }
 }
 
@@ -112,7 +112,7 @@ case "validate rejects an override for a Skill outside the effective selection" 
   $ enozunu validate
   assert {
     exit 1
-    stderr contains "consumer.claude"
-    stderr contains "not selected"
+    stderr text contains "consumer.claude"
+    stderr text contains "not selected"
   }
 }

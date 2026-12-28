@@ -14,7 +14,7 @@ case "init scaffolds a starter manifest" {
 
   assert {
     exit 0
-    stdout contains "created"
+    stdout text contains "created"
     file <"enozunu.kdl"> exists
     file <".enozunu/.gitignore"> exists
   }
@@ -32,6 +32,6 @@ case "init refuses to overwrite an existing manifest" {
 
   assert {
     exit 1
-    stderr contains "refusing to overwrite"
+    stderr text contains "refusing to overwrite"
   }
 }

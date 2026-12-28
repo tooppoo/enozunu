@@ -67,7 +67,7 @@ case "summon materializes one skill pool into both target-native paths" {
     exit 0
     file <".claude/skills/demo-skill/SKILL.md"> exists
     file <".agents/skills/demo-skill/SKILL.md"> exists
-    file <".claude/agents/claude-agent.md"> contains "Demo agent for Claude"
-    file <".codex/agents/codex-agent.toml"> contains "demo agent for Codex"
+    file <".claude/agents/claude-agent.md"> text contains "Demo agent for Claude"
+    file <".codex/agents/codex-agent.toml"> text contains "demo agent for Codex"
   }
 }

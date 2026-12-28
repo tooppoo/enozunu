@@ -46,9 +46,9 @@ case "summon materializes a local skill and agent source for codex" {
   $ enozunu summon
   assert {
     exit 0
-    stdout contains "for codex"
-    file <".agents/skills/demo-skill/SKILL.md"> contains "demo skill for the codex summon happy path"
-    file <".codex/agents/demo-agent.toml"> contains "demo agent for the codex summon happy path"
-    file <".enozunu/provenance.json"> contains "codex"
+    stdout text contains "for codex"
+    file <".agents/skills/demo-skill/SKILL.md"> text contains "demo skill for the codex summon happy path"
+    file <".codex/agents/demo-agent.toml"> text contains "demo agent for the codex summon happy path"
+    file <".enozunu/provenance.json"> text contains "codex"
   }
 }

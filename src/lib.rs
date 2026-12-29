@@ -22,17 +22,20 @@ pub mod use_skill;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use diagnostics::{Diagnostic, DiagnosticCode};
+use diagnostics::{Diagnostic, DiagnosticCode, Warning};
 use extends::ManifestChain;
 use gist::{GistRequest, GistResolver, GitTransportGistResolver};
 use git::{CommitSha, GitError, GitResolutionRequest, GitResolver, GitSelector, ResolvedSource};
 use manifest::{GistArtifactSelector, SourceReference, TargetAi};
-use plan::ArtifactKind;
-use plan::PlannedMaterialization;
-use provenance::{ProvenanceEntry, ProvenanceGitSelector, ProvenanceRecord, ProvenanceSource};
+use materialize::SourceBase;
+use plan::{ArtifactKind, PlannedMaterialization, PlannedSource};
+use provenance::{
+    DeclaredSource, EntryOrigin, ProvenanceEntry, ProvenanceGitSelector, ProvenanceRecord,
+    ProvenanceSource,
+};
 
 pub const MANIFEST_FILE_NAME: &str = "enozunu.kdl";
-pub const PROVENANCE_VERSION: u32 = 1;
+pub const PROVENANCE_VERSION: u32 = 2;
 
 /// What a source reference resolved to in this run.
 ///
@@ -63,7 +66,8 @@ pub struct MaterializedEntry {
     pub source_name: String,
     pub kind: plan::ArtifactKind,
     pub target_ai: TargetAi,
-    pub origin: ResolvedOrigin,
+    /// Where each source came from, in the order the artifact was composed.
+    pub origins: Vec<ResolvedOrigin>,
     pub target_rel_path: String,
 }
 
@@ -98,6 +102,7 @@ pub struct MaterializeOutcome {
     pub lock: LockOutcome,
     /// Where the lock file lives for this run, so the CLI reports the same path the pipeline used.
     pub lock_path: PathBuf,
+    pub warnings: Vec<Warning>,
 }
 
 /// Loads and validates the manifest at `manifest_path`, resolving its `extends` chain if it declares one.
@@ -278,58 +283,31 @@ pub fn run_materialize(
 
     let mut checked = Vec::new();
     for entry in &planned {
-        let declared_in = chain.layer(entry.declared_in);
-        let (source_base, local_root) = match &entry.reference {
-            SourceReference::Git { url, selector, .. } => (
-                &session.git_sources[&(url.clone(), selector.clone())].content_root,
-                None,
-            ),
-            // A `local.path` resolves from the manifest that declared it, and stays inside the content of the Git or Gist source that provided that manifest.
-            SourceReference::Local { .. } => {
-                (&declared_in.local_base, declared_in.content_root.as_deref())
-            }
-            SourceReference::Gist { id, revision, .. } => (
-                &session.gist_sources[&gist_key(id, revision)].content_root,
-                None,
-            ),
-        };
-        match materialize::check(
-            entry,
-            source_base,
-            local_root,
-            project_root,
-            &target_rel_paths,
-        ) {
-            Ok(mut c) => {
-                // Instructions are rendered here, inside the check phase: the source read, UTF-8 decode, and composition all complete before the first target write, so a failing instruction leaves Skills, agents, and other targets untouched.
+        let bases: Vec<SourceBase> = entry
+            .sources
+            .iter()
+            .map(|source| source_base(source, &session, &chain))
+            .collect();
+        // Instructions are rendered here, inside the check phase: every source read, UTF-8 decode, and the composition complete before the first target write, so a failing instruction leaves Skills, agents, and other targets untouched.
+        let result =
+            materialize::check(entry, &bases, project_root, &target_rel_paths).and_then(|mut c| {
                 if entry.kind == ArtifactKind::Instruction {
-                    match render_instruction(entry, &c.source_abs, &manifest) {
-                        Ok(content) => {
-                            c.rendered = Some(materialize::RenderedContent::Instruction(content))
-                        }
-                        Err(d) => {
-                            diags.push(d);
-                            continue;
-                        }
-                    }
+                    let content = render_instruction(entry, &c.source_abs, &manifest)?;
+                    c.rendered = Some(materialize::RenderedContent::Instruction(content));
                 }
-                let origin = match &entry.reference {
-                    SourceReference::Git { url, selector, .. } => ResolvedOrigin::Git {
-                        revision: session.git_sources[&(url.clone(), selector.clone())]
-                            .commit
-                            .clone(),
-                    },
-                    SourceReference::Local { .. } => ResolvedOrigin::Local {
-                        resolved_path: c.source_abs.display().to_string(),
-                    },
-                    SourceReference::Gist { id, revision, .. } => ResolvedOrigin::Gist {
-                        id: id.as_str().to_owned(),
-                        revision: session.gist_sources[&gist_key(id, revision)].commit.clone(),
-                    },
-                };
-                checked.push((entry, origin, c));
+                Ok(c)
+            });
+        match result {
+            Ok(c) => {
+                let origins: Vec<ResolvedOrigin> = entry
+                    .sources
+                    .iter()
+                    .zip(&c.source_abs)
+                    .map(|(source, path)| resolved_origin(source, path, &session))
+                    .collect();
+                checked.push((entry, origins, c));
             }
-            Err(d) => diags.push(d),
+            Err(d) => diags.extend(d),
         }
     }
     if !diags.is_empty() {
@@ -338,7 +316,7 @@ pub fn run_materialize(
 
     let mut results = Vec::new();
     let mut provenance_entries = Vec::new();
-    for (entry, origin, checked) in checked {
+    for (entry, origins, checked) in checked {
         materialize::execute(&checked).map_err(|diag| {
             vec![if entry.skill_overrides.is_empty() {
                 diag
@@ -346,10 +324,28 @@ pub fn run_materialize(
                 materialize::override_diagnostic(entry, diag)
             }]
         })?;
+        let mut declared_sources: Vec<DeclaredSource> = entry
+            .sources
+            .iter()
+            .zip(&origins)
+            .map(|(source, origin)| DeclaredSource {
+                source: provenance_source(&source.reference, origin),
+                declared_in: chain
+                    .uses_extends()
+                    .then(|| chain.layer(source.declared_in).origin.to_provenance()),
+            })
+            .collect();
         provenance_entries.push(ProvenanceEntry {
             source_name: entry.source_name.clone(),
             kind: entry.kind.as_str().to_owned(),
-            source: provenance_source(&entry.reference, &origin),
+            origin: match entry.kind {
+                ArtifactKind::Instruction => EntryOrigin::Composed {
+                    sources: declared_sources,
+                },
+                ArtifactKind::Skill | ArtifactKind::Agent => {
+                    EntryOrigin::Copied(declared_sources.remove(0))
+                }
+            },
             target_ai: entry.target_ai.as_str().to_owned(),
             target_path: entry.target_rel_path.clone(),
             overrides: (!entry.skill_overrides.is_empty()).then(|| {
@@ -359,14 +355,15 @@ pub fn run_materialize(
                     operations: entry.skill_overrides.clone(),
                 }
             }),
-            declared_in: chain
-                .uses_extends()
-                .then(|| chain.layer(entry.declared_in).origin.to_provenance()),
             instruction_override_history: entry
                 .instruction_override_history
                 .iter()
                 .map(|step| provenance::InstructionOverride {
-                    replaced: chain.layer(step.replaced).origin.to_provenance(),
+                    replaced: step
+                        .replaced
+                        .iter()
+                        .map(|layer| chain.layer(*layer).origin.to_provenance())
+                        .collect(),
                     replacement: chain.layer(step.replacement).origin.to_provenance(),
                 })
                 .collect(),
@@ -375,7 +372,7 @@ pub fn run_materialize(
             source_name: entry.source_name.clone(),
             kind: entry.kind,
             target_ai: entry.target_ai,
-            origin,
+            origins,
             target_rel_path: entry.target_rel_path.clone(),
         });
     }
@@ -412,6 +409,7 @@ pub fn run_materialize(
         entries: results,
         lock: lock_outcome,
         lock_path,
+        warnings: manifest.warnings(),
     })
 }
 
@@ -460,24 +458,65 @@ fn manifest_overlap_diagnostics(
     diags
 }
 
-/// Reads and renders one instruction entry's base document with its target's Skill usage rules.
-///
-/// The failure wording names the artifact kind and the provider-side source identity (`instruction `claude``), matching how every other artifact reports.
+/// Where one planned source's paths resolve from. Its remote source must already be resolved in `session`.
+fn source_base<'a>(
+    source: &PlannedSource,
+    session: &'a Session,
+    chain: &'a ManifestChain,
+) -> SourceBase<'a> {
+    let (dir, local_root) = match &source.reference {
+        SourceReference::Git { url, selector, .. } => (
+            &session.git_sources[&(url.clone(), selector.clone())].content_root,
+            None,
+        ),
+        // A `local.path` resolves from the manifest that declared it, and stays inside the content of the Git or Gist source that provided that manifest.
+        SourceReference::Local { .. } => {
+            let declared_in = chain.layer(source.declared_in);
+            (&declared_in.local_base, declared_in.content_root.as_deref())
+        }
+        SourceReference::Gist { id, revision, .. } => (
+            &session.gist_sources[&gist_key(id, revision)].content_root,
+            None,
+        ),
+    };
+    SourceBase { dir, local_root }
+}
+
+/// What one planned source resolved to. Its remote source must already be resolved in `session`.
+fn resolved_origin(source: &PlannedSource, source_abs: &Path, session: &Session) -> ResolvedOrigin {
+    match &source.reference {
+        SourceReference::Git { url, selector, .. } => ResolvedOrigin::Git {
+            revision: session.git_sources[&(url.clone(), selector.clone())]
+                .commit
+                .clone(),
+        },
+        SourceReference::Local { .. } => ResolvedOrigin::Local {
+            resolved_path: source_abs.display().to_string(),
+        },
+        SourceReference::Gist { id, revision, .. } => ResolvedOrigin::Gist {
+            id: id.as_str().to_owned(),
+            revision: session.gist_sources[&gist_key(id, revision)].commit.clone(),
+        },
+    }
+}
+
+/// Reads one instruction entry's base documents and renders them with its target's Skill usage rules, reporting every unreadable document.
 fn render_instruction(
     entry: &PlannedMaterialization,
-    source_abs: &Path,
+    source_abs: &[PathBuf],
     manifest: &manifest::Manifest,
-) -> Result<String, Diagnostic> {
-    let bytes = std::fs::read(source_abs).map_err(|e| {
-        Diagnostic::new(
-            DiagnosticCode::Io,
-            format!(
-                "{} `{}`: failed to read base document: {e}",
-                entry.kind.as_str(),
-                entry.source_name
-            ),
-        )
-    })?;
+) -> Result<String, Vec<Diagnostic>> {
+    let mut documents = Vec::new();
+    let mut diags = Vec::new();
+    for (source, path) in entry.sources.iter().zip(source_abs) {
+        match read_document(&source.label, path) {
+            Ok(document) => documents.push(document),
+            Err(d) => diags.push(d),
+        }
+    }
+    if !diags.is_empty() {
+        return Err(diags);
+    }
 
     // The entry exists only because this target's consumer is declared (see plan_target), so the lookup cannot miss.
     let usages = match entry.target_ai {
@@ -488,14 +527,20 @@ fn render_instruction(
     .map(|c| c.use_skills.as_slice())
     .expect("an instruction is planned only for a declared consumer target");
 
-    instruction::render(&bytes, usages).map_err(|e| match e {
+    Ok(instruction::render(&documents, usages))
+}
+
+fn read_document(label: &str, path: &Path) -> Result<String, Diagnostic> {
+    let bytes = std::fs::read(path).map_err(|e| {
+        Diagnostic::new(
+            DiagnosticCode::Io,
+            format!("{label}: failed to read base document: {e}"),
+        )
+    })?;
+    instruction::decode_document(&bytes).map_err(|e| match e {
         instruction::RenderError::InvalidUtf8 { valid_up_to } => Diagnostic::new(
             DiagnosticCode::ArtifactShape,
-            format!(
-                "{} `{}`: base document is not valid UTF-8 (valid up to byte {valid_up_to})",
-                entry.kind.as_str(),
-                entry.source_name
-            ),
+            format!("{label}: base document is not valid UTF-8 (valid up to byte {valid_up_to})"),
         ),
     })
 }
@@ -527,8 +572,8 @@ fn frozen_lock_diagnostics(
     }
     let mut diags = Vec::new();
     let mut seen = HashSet::new();
-    for entry in planned {
-        let SourceReference::Git { url, selector, .. } = &entry.reference else {
+    for source in planned.iter().flat_map(|entry| &entry.sources) {
+        let SourceReference::Git { url, selector, .. } = &source.reference else {
             continue;
         };
         let (kind, value) = match selector {
@@ -604,8 +649,8 @@ fn resolve_git_sources(
     session: &mut Session,
 ) -> Result<(), Vec<Diagnostic>> {
     let mut diags = Vec::new();
-    for entry in planned {
-        let SourceReference::Git { url, selector, .. } = &entry.reference else {
+    for source in planned.iter().flat_map(|entry| &entry.sources) {
+        let SourceReference::Git { url, selector, .. } = &source.reference else {
             continue;
         };
         if let Err(d) = session.resolve_git(url, selector) {
@@ -633,8 +678,8 @@ fn resolve_gist_sources(
     session: &mut Session,
 ) -> Result<(), Vec<Diagnostic>> {
     let mut diags = Vec::new();
-    for entry in planned {
-        let SourceReference::Gist { id, revision, .. } = &entry.reference else {
+    for source in planned.iter().flat_map(|entry| &entry.sources) {
+        let SourceReference::Gist { id, revision, .. } = &source.reference else {
             continue;
         };
         if let Err(d) = session.resolve_gist(id, revision) {

@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use kdl::{KdlDocument, KdlNode};
 
-use crate::diagnostics::{Diagnostic, DiagnosticCode};
+use crate::diagnostics::{Diagnostic, DiagnosticCode, Warning, WarningCode};
 use crate::git::{CommitSha, GitSelector};
 use crate::skill_override::{self, Operation};
 
@@ -42,6 +42,46 @@ impl GistId {
 pub struct Manifest {
     pub provider: Provider,
     pub consumer: Consumer,
+}
+
+impl Manifest {
+    /// Reports references that repeat within one generated instruction file, once per repeated reference.
+    ///
+    /// Repeats are legal and every occurrence is generated, so they are worth a warning, not an error. Only targets that will be generated are checked.
+    pub fn warnings(&self) -> Vec<Warning> {
+        let mut warnings = Vec::new();
+        for (ai, _) in self.consumer.targets() {
+            let Some(instruction) = self.provider.instructions.get(ai) else {
+                continue;
+            };
+            let sources = &instruction.sources;
+            for (first, source) in sources.iter().enumerate() {
+                if sources[..first].iter().any(|s| s.same_reference(source)) {
+                    continue;
+                }
+                let positions: Vec<String> = sources
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| s.same_reference(source))
+                    .map(|(index, _)| format!("#{}", index + 1))
+                    .collect();
+                if let [earlier @ .., last] = positions.as_slice()
+                    && !earlier.is_empty()
+                {
+                    warnings.push(Warning {
+                        code: WarningCode::DuplicateInstructionSource,
+                        message: format!(
+                            "instruction `{}`: sources {} and {last} are the same reference ({}); the document is included more than once",
+                            ai.as_str(),
+                            earlier.join(", "),
+                            source.reference.describe()
+                        ),
+                    });
+                }
+            }
+        }
+        warnings
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -92,19 +132,19 @@ pub struct ManifestLayer {
 /// A declared source without a corresponding `consumer` target is valid and simply stays unused, matching unselected Skill and agent sources.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct InstructionsDecl {
-    pub claude: Option<InstructionSource>,
-    pub codex: Option<InstructionSource>,
+    pub claude: Option<InstructionSources>,
+    pub codex: Option<InstructionSources>,
 }
 
 impl InstructionsDecl {
-    pub fn get(&self, ai: TargetAi) -> Option<&InstructionSource> {
+    pub fn get(&self, ai: TargetAi) -> Option<&InstructionSources> {
         match ai {
             TargetAi::Claude => self.claude.as_ref(),
             TargetAi::Codex => self.codex.as_ref(),
         }
     }
 
-    fn slot(&mut self, ai: TargetAi) -> &mut Option<InstructionSource> {
+    fn slot(&mut self, ai: TargetAi) -> &mut Option<InstructionSources> {
         match ai {
             TargetAi::Claude => &mut self.claude,
             TargetAi::Codex => &mut self.codex,
@@ -112,18 +152,49 @@ impl InstructionsDecl {
     }
 }
 
-/// One target's effective instruction base document source and the manifest layer that declared it.
+/// One target's effective instruction sources, in output order.
+///
+/// A validated manifest never holds an empty list: a target declaration needs at least one source. The order decides where each document appears in the generated file and says nothing about which instruction wins.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InstructionSource {
-    pub reference: SourceReference,
-    pub declared_in: LayerId,
+pub struct InstructionSources {
+    pub sources: Vec<InstructionSource>,
     override_inherited: bool,
     pub override_history: Vec<InstructionOverride>,
 }
 
+impl InstructionSources {
+    /// The layers that declared these sources, base first, each listed once.
+    fn declaring_layers(&self) -> Vec<LayerId> {
+        let mut layers: Vec<LayerId> = self.sources.iter().map(|s| s.declared_in).collect();
+        // Composition keeps the sources of one layer contiguous, so removing adjacent repeats removes all of them.
+        layers.dedup();
+        layers
+    }
+}
+
+/// One base document source and the manifest layer that declared it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstructionSource {
+    pub reference: SourceReference,
+    pub declared_in: LayerId,
+}
+
+impl InstructionSource {
+    /// Whether both sources are the same declaration-level reference, judged without reading either document.
+    ///
+    /// A `local` path means a file relative to its declaring manifest, so equal paths from different layers are different references.
+    fn same_reference(&self, other: &InstructionSource) -> bool {
+        self.reference == other.reference
+            && (!matches!(self.reference, SourceReference::Local { .. })
+                || self.declared_in == other.declared_in)
+    }
+}
+
+/// One explicit replacement of a target's whole inherited source list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstructionOverride {
-    pub replaced: LayerId,
+    /// The layers whose sources were effective until this replacement, base first.
+    pub replaced: Vec<LayerId>,
     pub replacement: LayerId,
 }
 
@@ -167,6 +238,38 @@ pub enum SourceReference {
         revision: CommitSha,
         selector: GistArtifactSelector,
     },
+}
+
+impl SourceReference {
+    /// Names the declared reference in diagnostics, with every field that identifies it.
+    pub fn describe(&self) -> String {
+        match self {
+            SourceReference::Git {
+                url,
+                selector,
+                path,
+            } => {
+                let (kind, value) = match selector {
+                    GitSelector::Branch(branch) => ("branch", branch.as_str()),
+                    GitSelector::Tag(tag) => ("tag", tag.as_str()),
+                    GitSelector::Revision(revision) => ("revision", revision.as_str()),
+                };
+                format!("git `{url}` {kind} `{value}` path `{path}`")
+            }
+            SourceReference::Local { path } => format!("local `{path}`"),
+            SourceReference::Gist {
+                id,
+                revision,
+                selector,
+            } => {
+                let pinned = format!("gist `{}` revision `{}`", id.as_str(), revision.as_str());
+                match selector {
+                    GistArtifactSelector::Root => pinned,
+                    GistArtifactSelector::File { path } => format!("{pinned} file `{path}`"),
+                }
+            }
+        }
+    }
 }
 
 /// A source reference read as an Enozunu manifest: the target of an `extends` declaration.
@@ -543,7 +646,14 @@ fn compose_collecting(
             },
             chain,
         };
-        merge_provider(&mut provider, layer.provider, describe, &scope, diags);
+        merge_provider(
+            &mut provider,
+            layer.id,
+            layer.provider,
+            describe,
+            &scope,
+            diags,
+        );
         let Some(layer_consumer) = layer.consumer else {
             continue;
         };
@@ -614,6 +724,7 @@ struct LayerScope {
 /// The merge key is the artifact kind plus its identity: the source name for Skills and agents, the target AI for instruction sources.
 fn merge_provider(
     provider: &mut Provider,
+    layer_id: LayerId,
     layer: Provider,
     describe: &dyn Fn(LayerId) -> String,
     scope: &LayerScope,
@@ -646,8 +757,8 @@ fn merge_provider(
             (true, Some(existing)) => {
                 source.override_history = std::mem::take(&mut existing.override_history);
                 source.override_history.push(InstructionOverride {
-                    replaced: existing.declared_in,
-                    replacement: source.declared_in,
+                    replaced: existing.declaring_layers(),
+                    replacement: layer_id,
                 });
                 source.override_inherited = false;
                 *slot = Some(source);
@@ -658,8 +769,8 @@ fn merge_provider(
             )),
             (false, Some(existing)) => diags.push(redeclared(
                 &format!("`provider.instructions.{}`", ai.as_str()),
-                describe(existing.declared_in),
-                describe(source.declared_in),
+                describe(existing.sources[0].declared_in),
+                describe(layer_id),
             )),
             (false, None) => *slot = Some(source),
         }
@@ -857,37 +968,25 @@ fn parse_provider(node: &KdlNode, layer: LayerId, diags: &mut Vec<Diagnostic>) -
     }
 }
 
-/// One `provider.instructions.<target>` declaration before cross-target reference resolution.
-///
-/// A `use-same-instruction` reference resolves against sibling declarations only after every target is parsed, so parsing records the unresolved reference and resolution replaces it with the referenced target's effective `SourceReference`.
-/// The reference never becomes its own source identity: only the reused source reference crosses into the resolved `InstructionsDecl`, so the referencing target keeps its own provenance and target path.
-/// A declaration that failed to parse is kept as `Invalid` rather than dropped, so a reference to a malformed target does not misreport it as undeclared and repeats no error the failed declaration already produced.
-enum InstructionDeclParsed {
-    Normal(SourceReference),
-    /// A `use-same-instruction "<target>"` reference (issue #60): reuses the referenced target's effective source.
-    UseSame {
-        referenced: TargetAi,
-    },
-    Invalid,
-}
-
 /// The parsed-but-unresolved `provider.instructions` block.
+///
+/// A target whose declaration failed to parse keeps the items that did parse, so a reference to it neither misreports it as undeclared nor repeats an error it already produced.
 #[derive(Default)]
 struct InstructionsParsed {
-    claude: Option<InstructionDeclParsed>,
-    codex: Option<InstructionDeclParsed>,
+    claude: Option<Vec<SequenceItem<SourceReference>>>,
+    codex: Option<Vec<SequenceItem<SourceReference>>>,
     override_inherited: [bool; 2],
 }
 
 impl InstructionsParsed {
-    fn slot(&mut self, ai: TargetAi) -> &mut Option<InstructionDeclParsed> {
+    fn slot(&mut self, ai: TargetAi) -> &mut Option<Vec<SequenceItem<SourceReference>>> {
         match ai {
             TargetAi::Claude => &mut self.claude,
             TargetAi::Codex => &mut self.codex,
         }
     }
 
-    fn get(&self, ai: TargetAi) -> Option<&InstructionDeclParsed> {
+    fn get(&self, ai: TargetAi) -> Option<&Vec<SequenceItem<SourceReference>>> {
         match ai {
             TargetAi::Claude => self.claude.as_ref(),
             TargetAi::Codex => self.codex.as_ref(),
@@ -895,9 +994,9 @@ impl InstructionsParsed {
     }
 }
 
-/// Parses `provider.instructions`: at most one base document source per target AI, declared directly or reused from another target with `use-same-instruction`.
+/// Parses `provider.instructions`: at most one declaration per target AI, each an ordered list of base document sources declared directly or reused from another target with `use-same-instruction`.
 ///
-/// The child node name doubles as the source's diagnostic and provenance identity (`instruction `claude``), because an instruction declaration has no user-defined name.
+/// The child node name doubles as the instruction's diagnostic and provenance identity (`instruction `claude``), because an instruction declaration has no user-defined name.
 fn parse_instructions(
     node: &KdlNode,
     layer: LayerId,
@@ -958,187 +1057,107 @@ fn parse_instructions(
                 }
             }
             // The removed issue #53 alias form is detected by its `same-as` property and rejected with a migration hint rather than falling through to the normal-declaration shape errors, because released config-version=1 manifests used it (issue #68).
-            let declaration = if child.get("same-as").is_some() {
+            let items = if child.get("same-as").is_some() {
                 diags.push(Diagnostic::new(
                     DiagnosticCode::ManifestShape,
                     format!(
                         "`provider.instructions.{target}` `same-as` is no longer supported; declare `use-same-instruction \"<target>\"` inside the target block instead"
                     ),
                 ));
-                None
-            } else if has_use_same_instruction(child) {
-                parse_instruction_use_same(child, target, target_ai, diags)
+                Vec::new()
             } else {
-                parse_source_reference(
-                    child,
-                    ReferenceShape::File,
-                    &format!("instruction `{target}`"),
-                    diags,
-                )
-                .map(InstructionDeclParsed::Normal)
+                parse_instruction_items(child, target_ai, diags)
             };
-            // A parse failure records `Invalid` rather than absence, so the target still counts as declared for a later reference and duplicate check.
-            *parsed.slot(target_ai) = Some(declaration.unwrap_or(InstructionDeclParsed::Invalid));
+            // A failed declaration is still recorded, so the target counts as declared for a later reference and duplicate check.
+            *parsed.slot(target_ai) = Some(items);
         }
     }
 
     resolve_instructions(&parsed, layer, diags)
 }
 
-fn has_use_same_instruction(node: &KdlNode) -> bool {
-    node.children().is_some_and(|c| {
-        c.nodes()
-            .iter()
-            .any(|n| n.name().value() == "use-same-instruction")
-    })
-}
-
-/// Parses the `use-same-instruction` form of a `provider.instructions.<target>` declaration (issue #60).
-///
-/// An instruction source is singular, so the reference is the whole declaration: exactly one `use-same-instruction` node and no source reference block may share the target, because combining them would mean choosing between two sources for one value.
-fn parse_instruction_use_same(
+/// Parses one instruction target's children into its ordered items, reporting every invalid child.
+fn parse_instruction_items(
     node: &KdlNode,
-    target: &str,
     target_ai: TargetAi,
     diags: &mut Vec<Diagnostic>,
-) -> Option<InstructionDeclParsed> {
-    let children = node
-        .children()
-        .expect("the caller found a `use-same-instruction` child");
-    let (use_same_nodes, other_nodes): (Vec<_>, Vec<_>) = children
-        .nodes()
-        .iter()
-        .partition(|n| n.name().value() == "use-same-instruction");
-
-    if !other_nodes.is_empty() {
+) -> Vec<SequenceItem<SourceReference>> {
+    let target = target_ai.as_str();
+    let nodes = node.children().map(|c| c.nodes()).unwrap_or_default();
+    if nodes.is_empty() {
         diags.push(Diagnostic::new(
             DiagnosticCode::ManifestShape,
             format!(
-                "`provider.instructions.{target}` must not combine `use-same-instruction` with a source reference block; an instruction source is exactly one of a source reference block or `use-same-instruction`"
+                "instruction `{target}` must contain at least one source reference block (`git`, `local`, or `gist`) or `use-same-instruction`"
             ),
         ));
-        return None;
     }
 
-    let [use_same] = use_same_nodes.as_slice() else {
-        diags.push(Diagnostic::new(
-            DiagnosticCode::ManifestShape,
-            format!(
-                "`provider.instructions.{target}` declares {} `use-same-instruction` nodes; at most one is allowed",
-                use_same_nodes.len()
-            ),
-        ));
-        return None;
-    };
-
-    parse_use_same(
-        use_same,
-        "use-same-instruction",
-        &format!("provider.instructions.{target}"),
-        target_ai,
-        diags,
-    )
-    .map(|referenced| InstructionDeclParsed::UseSame { referenced })
+    let mut items = Vec::new();
+    for (index, child) in nodes.iter().enumerate() {
+        // The position counts manifest nodes, which differs from the source position once `use-same-instruction` expands, so the wording keeps the two apart.
+        let position = if nodes.len() > 1 {
+            format!(" (node #{})", index + 1)
+        } else {
+            String::new()
+        };
+        if child.name().value() == "use-same-instruction" {
+            items.extend(
+                parse_use_same(
+                    child,
+                    "use-same-instruction",
+                    &format!("provider.instructions.{target}"),
+                    target_ai,
+                    diags,
+                )
+                .map(SequenceItem::UseSame),
+            );
+        } else {
+            items.extend(
+                parse_source_block(
+                    child,
+                    ReferenceShape::File,
+                    &format!("instruction `{target}`{position}"),
+                    diags,
+                )
+                .map(|reference| SequenceItem::Local(vec![reference])),
+            );
+        }
+    }
+    items
 }
 
 /// Resolves parsed instruction declarations into the domain `InstructionsDecl`.
 ///
-/// A normal declaration keeps its own source. A `use-same-instruction` reference reuses the referenced target's *effective* source, resolved after the whole block is parsed so sibling order does not matter. A reference to an undeclared target is rejected; a reference chain is followed and only a cycle is rejected.
+/// `use-same-instruction` expands to the referenced target's effective sources at its own position. It resolves within this layer only, so every resulting source is declared by this layer.
 fn resolve_instructions(
     parsed: &InstructionsParsed,
     layer: LayerId,
     diags: &mut Vec<Diagnostic>,
 ) -> InstructionsDecl {
-    let mut resolver = InstructionResolver {
-        states: [SequenceState::Pending, SequenceState::Pending],
-    };
-    // `use-same-instruction` resolves within this layer only, so a reused source is always declared by the same layer.
-    let mut source = |ai| {
-        resolver
-            .effective(ai, parsed, diags)
-            .map(|reference| InstructionSource {
-                reference,
-                declared_in: layer,
-                override_inherited: parsed.override_inherited[state_index(ai)],
-                override_history: Vec::new(),
-            })
+    let mut resolver = SequenceResolver::new(
+        |ai| parsed.get(ai).map(Vec::as_slice),
+        "provider.instructions",
+        "use-same-instruction",
+    );
+    let mut sources = |ai| {
+        parsed.get(ai)?;
+        Some(InstructionSources {
+            sources: resolver
+                .effective(ai, diags)
+                .into_iter()
+                .map(|reference| InstructionSource {
+                    reference,
+                    declared_in: layer,
+                })
+                .collect(),
+            override_inherited: parsed.override_inherited[state_index(ai)],
+            override_history: Vec::new(),
+        })
     };
     InstructionsDecl {
-        claude: source(TargetAi::Claude),
-        codex: source(TargetAi::Codex),
-    }
-}
-
-/// Resolves each target's effective instruction source, memoized so every slot is computed once and a cycle is reported once.
-struct InstructionResolver {
-    states: [SequenceState<Option<SourceReference>>; 2],
-}
-
-impl InstructionResolver {
-    fn effective(
-        &mut self,
-        ai: TargetAi,
-        parsed: &InstructionsParsed,
-        diags: &mut Vec<Diagnostic>,
-    ) -> Option<SourceReference> {
-        match &self.states[state_index(ai)] {
-            SequenceState::Done(reference) => return reference.clone(),
-            // Cycles are detected at the referencing declaration before recursing, so resolution never re-enters an in-progress slot.
-            SequenceState::InProgress => unreachable!("cycle detected before recursion"),
-            SequenceState::Pending => {}
-        }
-        self.states[state_index(ai)] = SequenceState::InProgress;
-
-        let reference = match parsed.get(ai) {
-            None => None,
-            Some(InstructionDeclParsed::Normal(reference)) => Some(reference.clone()),
-            // A declaration that failed to parse already reported its own error; it resolves to no source without a second one.
-            Some(InstructionDeclParsed::Invalid) => None,
-            Some(InstructionDeclParsed::UseSame { referenced }) => {
-                self.reused(ai, *referenced, parsed, diags)
-            }
-        };
-
-        self.states[state_index(ai)] = SequenceState::Done(reference.clone());
-        reference
-    }
-
-    /// The referenced target's effective source, or `None` with a diagnostic when the reference is invalid.
-    fn reused(
-        &mut self,
-        ai: TargetAi,
-        referenced: TargetAi,
-        parsed: &InstructionsParsed,
-        diags: &mut Vec<Diagnostic>,
-    ) -> Option<SourceReference> {
-        if parsed.get(referenced).is_none() {
-            diags.push(Diagnostic::new(
-                DiagnosticCode::ManifestShape,
-                format!(
-                    "`provider.instructions.{}` `use-same-instruction` references `provider.instructions.{}`, which is not declared",
-                    ai.as_str(),
-                    referenced.as_str()
-                ),
-            ));
-            return None;
-        }
-
-        if matches!(
-            self.states[state_index(referenced)],
-            SequenceState::InProgress
-        ) {
-            diags.push(Diagnostic::new(
-                DiagnosticCode::ManifestShape,
-                format!(
-                    "`provider.instructions.{}` `use-same-instruction` reference to `provider.instructions.{}` forms a reference cycle",
-                    ai.as_str(),
-                    referenced.as_str()
-                ),
-            ));
-            return None;
-        }
-
-        self.effective(referenced, parsed, diags)
+        claude: sources(TargetAi::Claude),
+        codex: sources(TargetAi::Codex),
     }
 }
 
@@ -1225,66 +1244,76 @@ fn parse_source_reference(
     label: &str,
     diags: &mut Vec<Diagnostic>,
 ) -> Option<SourceReference> {
-    let mut git_blocks = Vec::new();
-    let mut local_blocks = Vec::new();
-    let mut gist_blocks = Vec::new();
+    let mut blocks = Vec::new();
     let mut ok = true;
 
-    if let Some(children) = node.children() {
-        for block in children.nodes() {
-            match block.name().value() {
-                "git" => git_blocks.push(block),
-                "local" => local_blocks.push(block),
-                "gist" => gist_blocks.push(block),
-                // `branch` and `path` were top-level fields before source reference blocks existed, so their appearance here most likely means an unmigrated manifest; `revision` and `tag` are grouped with them because they are also `git` block fields.
-                other @ ("branch" | "revision" | "tag" | "path" | "url") => {
-                    diags.push(Diagnostic::new(
-                        DiagnosticCode::UnsupportedSourceReference,
-                        format!(
-                            "{label} declares `{other}` outside a source reference block; declare it inside a `git` block"
-                        ),
-                    ));
-                    ok = false;
-                }
-                other => {
-                    diags.push(Diagnostic::new(
-                        DiagnosticCode::UnsupportedSourceReference,
-                        format!(
-                            "{label} uses unsupported source reference block `{other}`; supported blocks are `git`, `local`, and `gist`"
-                        ),
-                    ));
-                    ok = false;
-                }
-            }
+    for child in node.children().map(|c| c.nodes()).unwrap_or_default() {
+        if matches!(child.name().value(), "git" | "local" | "gist") {
+            blocks.push(child);
+        } else {
+            // Only reports the unsupported node; it never yields a reference.
+            parse_source_block(child, shape, label, diags);
+            ok = false;
         }
     }
 
-    let total = git_blocks.len() + local_blocks.len() + gist_blocks.len();
-    let reference = if total == 0 {
-        diags.push(Diagnostic::new(
-            DiagnosticCode::ManifestShape,
-            format!(
-                "{label} must contain exactly one source reference block (`git`, `local`, or `gist`)"
-            ),
-        ));
-        None
-    } else if total > 1 {
-        diags.push(Diagnostic::new(
-            DiagnosticCode::ManifestShape,
-            format!("{label} declares {total} source reference blocks; exactly one is allowed"),
-        ));
-        None
-    } else if let [git] = git_blocks.as_slice() {
-        parse_git_reference(git, label, diags)
-    } else if let [local] = local_blocks.as_slice() {
-        parse_local_reference(local, label, diags)
-    } else if let [gist] = gist_blocks.as_slice() {
-        parse_gist_reference(gist, shape, label, diags)
-    } else {
-        None
+    let reference = match blocks.as_slice() {
+        [] => {
+            diags.push(Diagnostic::new(
+                DiagnosticCode::ManifestShape,
+                format!(
+                    "{label} must contain exactly one source reference block (`git`, `local`, or `gist`)"
+                ),
+            ));
+            None
+        }
+        [block] => parse_source_block(block, shape, label, diags),
+        _ => {
+            diags.push(Diagnostic::new(
+                DiagnosticCode::ManifestShape,
+                format!(
+                    "{label} declares {} source reference blocks; exactly one is allowed",
+                    blocks.len()
+                ),
+            ));
+            None
+        }
     };
 
     if ok { reference } else { None }
+}
+
+/// Parses one node as a `git` / `local` / `gist` source reference block, rejecting any other node.
+fn parse_source_block(
+    block: &KdlNode,
+    shape: ReferenceShape,
+    label: &str,
+    diags: &mut Vec<Diagnostic>,
+) -> Option<SourceReference> {
+    match block.name().value() {
+        "git" => parse_git_reference(block, label, diags),
+        "local" => parse_local_reference(block, label, diags),
+        "gist" => parse_gist_reference(block, shape, label, diags),
+        // `branch` and `path` were top-level fields before source reference blocks existed, so their appearance here most likely means an unmigrated manifest; `revision` and `tag` are grouped with them because they are also `git` block fields.
+        other @ ("branch" | "revision" | "tag" | "path" | "url") => {
+            diags.push(Diagnostic::new(
+                DiagnosticCode::UnsupportedSourceReference,
+                format!(
+                    "{label} declares `{other}` outside a source reference block; declare it inside a `git` block"
+                ),
+            ));
+            None
+        }
+        other => {
+            diags.push(Diagnostic::new(
+                DiagnosticCode::UnsupportedSourceReference,
+                format!(
+                    "{label} uses unsupported source reference block `{other}`; supported blocks are `git`, `local`, and `gist`"
+                ),
+            ));
+            None
+        }
+    }
 }
 
 fn parse_git_reference(
@@ -1695,18 +1724,18 @@ fn parse_gist_reference(
     })
 }
 
-/// One ordered item of a repeatable consumer declaration sequence.
+/// One ordered item of a repeatable declaration sequence: a consumer target's selections or an instruction target's sources.
 ///
-/// `Local` holds one node's own selections; `UseSame` expands the referenced target's effective sequence at this position (issue #60). Item order is the manifest node order, and expansion preserves it, so a `use-same-*` node behaves like the referenced declarations written inline.
-enum ConsumerItem<T> {
+/// `Local` holds one node's own values; `UseSame` expands the referenced target's effective sequence at this position (issue #60). Item order is the manifest node order, and expansion preserves it, so a `use-same-*` node behaves like the referenced declarations written inline.
+enum SequenceItem<T> {
     Local(Vec<T>),
     UseSame(TargetAi),
 }
 
 /// One `consumer.<target>` block before cross-target reference resolution.
 struct TargetConsumerParsed {
-    use_skills: Vec<ConsumerItem<SkillUsage>>,
-    use_agents: Vec<ConsumerItem<String>>,
+    use_skills: Vec<SequenceItem<SkillUsage>>,
+    use_agents: Vec<SequenceItem<String>>,
     skill_overrides: BTreeMap<String, Vec<Operation>>,
 }
 
@@ -1776,8 +1805,8 @@ fn parse_target_consumer(
     diags: &mut Vec<Diagnostic>,
 ) -> TargetConsumerParsed {
     let target = target_ai.as_str();
-    let mut skill_items: Vec<ConsumerItem<SkillUsage>> = Vec::new();
-    let mut agent_items: Vec<ConsumerItem<String>> = Vec::new();
+    let mut skill_items: Vec<SequenceItem<SkillUsage>> = Vec::new();
+    let mut agent_items: Vec<SequenceItem<String>> = Vec::new();
     let mut skill_overrides: BTreeMap<String, Vec<Operation>> = BTreeMap::new();
 
     if let Some(children) = node.children() {
@@ -1797,7 +1826,7 @@ fn parse_target_consumer(
                         ));
                     } else {
                         skill_items
-                            .push(ConsumerItem::Local(parse_use_skills(child, target, diags)));
+                            .push(SequenceItem::Local(parse_use_skills(child, target, diags)));
                     }
                 }
                 "use-same-skills" => {
@@ -1808,7 +1837,7 @@ fn parse_target_consumer(
                         target_ai,
                         diags,
                     ) {
-                        skill_items.push(ConsumerItem::UseSame(referenced));
+                        skill_items.push(SequenceItem::UseSame(referenced));
                     }
                 }
                 "override-skill" => match skill_override::parse(child) {
@@ -1832,7 +1861,7 @@ fn parse_target_consumer(
                     )),
                 },
                 "use-agents" => {
-                    agent_items.push(ConsumerItem::Local(string_args(child, "use-agents", diags)));
+                    agent_items.push(SequenceItem::Local(string_args(child, "use-agents", diags)));
                 }
                 "use-same-agents" => {
                     if let Some(referenced) = parse_use_same(
@@ -1842,7 +1871,7 @@ fn parse_target_consumer(
                         target_ai,
                         diags,
                     ) {
-                        agent_items.push(ConsumerItem::UseSame(referenced));
+                        agent_items.push(SequenceItem::UseSame(referenced));
                     }
                 }
                 other => diags.push(Diagnostic::new(
@@ -1935,19 +1964,21 @@ fn parse_use_same(
 /// Skills and agents resolve as independent reference graphs, each memoized across targets so every sequence is computed once and a cycle is reported once.
 fn resolve_consumer(parsed: &ConsumerParsed, diags: &mut Vec<Diagnostic>) -> Consumer {
     let mut skills = SequenceResolver::new(
-        |target: &TargetConsumerParsed| &target.use_skills,
+        |ai| parsed.get(ai).map(|target| target.use_skills.as_slice()),
+        "consumer",
         "use-same-skills",
     );
     let mut agents = SequenceResolver::new(
-        |target: &TargetConsumerParsed| &target.use_agents,
+        |ai| parsed.get(ai).map(|target| target.use_agents.as_slice()),
+        "consumer",
         "use-same-agents",
     );
 
     let mut resolve = |ai: TargetAi, diags: &mut Vec<Diagnostic>| {
         let target = parsed.get(ai)?;
         Some(TargetConsumer {
-            use_skills: skills.effective(ai, parsed, diags),
-            use_agents: agents.effective(ai, parsed, diags),
+            use_skills: skills.effective(ai, diags),
+            use_agents: agents.effective(ai, diags),
             skill_overrides: target.skill_overrides.clone(),
         })
     };
@@ -1966,11 +1997,14 @@ enum SequenceState<T> {
     Done(T),
 }
 
-/// Resolves one logical repeatable value (`use-skills` or `use-agents`) across targets.
+/// Resolves one logical repeatable value (`use-skills`, `use-agents`, or instruction sources) across targets.
 ///
 /// `use-same-*` items expand the referenced target's *effective* sequence — itself resolved through this resolver — so references compose, and item order is preserved through expansion (issue #60).
 struct SequenceResolver<T, F> {
+    /// The items one target declared, or `None` when it is not declared.
     get: F,
+    /// The manifest path of the block that holds the targets, used verbatim in diagnostics.
+    scope: &'static str,
     /// The `use-same-*` node name for this logical value, used verbatim in diagnostics.
     node_name: &'static str,
     states: [SequenceState<Vec<T>>; 2],
@@ -1983,25 +2017,21 @@ fn state_index(ai: TargetAi) -> usize {
     }
 }
 
-impl<T, F> SequenceResolver<T, F>
+impl<'a, T, F> SequenceResolver<T, F>
 where
-    T: Clone,
-    F: Fn(&TargetConsumerParsed) -> &Vec<ConsumerItem<T>>,
+    T: Clone + 'a,
+    F: Fn(TargetAi) -> Option<&'a [SequenceItem<T>]>,
 {
-    fn new(get: F, node_name: &'static str) -> Self {
+    fn new(get: F, scope: &'static str, node_name: &'static str) -> Self {
         SequenceResolver {
             get,
+            scope,
             node_name,
             states: [SequenceState::Pending, SequenceState::Pending],
         }
     }
 
-    fn effective(
-        &mut self,
-        ai: TargetAi,
-        parsed: &ConsumerParsed,
-        diags: &mut Vec<Diagnostic>,
-    ) -> Vec<T> {
+    fn effective(&mut self, ai: TargetAi, diags: &mut Vec<Diagnostic>) -> Vec<T> {
         match &self.states[state_index(ai)] {
             SequenceState::Done(values) => return values.clone(),
             // Cycles are detected at the referencing item before recursing, so resolution never re-enters an in-progress sequence.
@@ -2010,17 +2040,13 @@ where
         }
         self.states[state_index(ai)] = SequenceState::InProgress;
 
-        let items = (self.get)(
-            parsed
-                .get(ai)
-                .expect("only declared targets are resolved or referenced"),
-        );
+        let items = (self.get)(ai).expect("only declared targets are resolved or referenced");
         let mut values = Vec::new();
         for item in items {
             match item {
-                ConsumerItem::Local(local) => values.extend(local.iter().cloned()),
-                ConsumerItem::UseSame(referenced) => {
-                    if let Some(expanded) = self.expansion(ai, *referenced, parsed, diags) {
+                SequenceItem::Local(local) => values.extend(local.iter().cloned()),
+                SequenceItem::UseSame(referenced) => {
+                    if let Some(expanded) = self.expansion(ai, *referenced, diags) {
                         values.extend(expanded);
                     }
                 }
@@ -2038,14 +2064,14 @@ where
         &mut self,
         ai: TargetAi,
         referenced: TargetAi,
-        parsed: &ConsumerParsed,
         diags: &mut Vec<Diagnostic>,
     ) -> Option<Vec<T>> {
-        if parsed.get(referenced).is_none() {
+        let scope = self.scope;
+        if (self.get)(referenced).is_none() {
             diags.push(Diagnostic::new(
                 DiagnosticCode::ManifestShape,
                 format!(
-                    "`consumer.{}` `{}` references `consumer.{}`, but `consumer.{}` is not declared",
+                    "`{scope}.{}` `{}` references `{scope}.{}`, but `{scope}.{}` is not declared",
                     ai.as_str(),
                     self.node_name,
                     referenced.as_str(),
@@ -2062,7 +2088,7 @@ where
             diags.push(Diagnostic::new(
                 DiagnosticCode::ManifestShape,
                 format!(
-                    "`consumer.{}` `{}` reference to `consumer.{}` forms a reference cycle",
+                    "`{scope}.{}` `{}` reference to `{scope}.{}` forms a reference cycle",
                     ai.as_str(),
                     self.node_name,
                     referenced.as_str()
@@ -2071,7 +2097,7 @@ where
             return None;
         }
 
-        Some(self.effective(referenced, parsed, diags))
+        Some(self.effective(referenced, diags))
     }
 }
 
@@ -3213,6 +3239,22 @@ enozunu config-version=1 {{
         )
     }
 
+    fn instruction_references(manifest: &Manifest, ai: TargetAi) -> Vec<SourceReference> {
+        let declared = manifest.provider.instructions.get(ai);
+        declared
+            .expect("the target declares an instruction")
+            .sources
+            .iter()
+            .map(|s| s.reference.clone())
+            .collect()
+    }
+
+    fn local(path: &str) -> SourceReference {
+        SourceReference::Local {
+            path: path.to_owned(),
+        }
+    }
+
     const CLAUDE_LOCAL_INSTRUCTION: &str = r#"      claude { local { path "CLAUDE.base.md" } }"#;
 
     #[test]
@@ -3230,18 +3272,18 @@ enozunu config-version=1 {
 "#;
         let manifest = parse(text).unwrap();
         assert_eq!(
-            manifest.provider.instructions.claude.map(|s| s.reference),
-            Some(SourceReference::Git {
+            instruction_references(&manifest, TargetAi::Claude),
+            [SourceReference::Git {
                 url: "https://example.com/r".to_owned(),
                 selector: GitSelector::Branch("main".to_owned()),
                 path: "instructions/CLAUDE.base.md".to_owned(),
-            })
+            }]
         );
         assert_eq!(
-            manifest.provider.instructions.codex.map(|s| s.reference),
-            Some(SourceReference::Local {
+            instruction_references(&manifest, TargetAi::Codex),
+            [SourceReference::Local {
                 path: "AGENTS.base.md".to_owned(),
-            })
+            }]
         );
     }
 
@@ -3263,7 +3305,7 @@ enozunu config-version=1 {
             .instructions
             .claude
             .as_ref()
-            .map(|s| &s.reference)
+            .map(|s| &s.sources[0].reference)
         else {
             panic!("expected a gist instruction source");
         };
@@ -3405,14 +3447,8 @@ enozunu config-version=1 {
         );
         let manifest = parse(&text).unwrap();
         assert_eq!(
-            manifest
-                .provider
-                .instructions
-                .get(TargetAi::Claude)
-                .map(|s| &s.reference),
-            Some(&SourceReference::Local {
-                path: "AGENTS.base.md".to_owned()
-            })
+            instruction_references(&manifest, TargetAi::Claude),
+            [local("AGENTS.base.md")]
         );
     }
 
@@ -3455,29 +3491,138 @@ enozunu config-version=1 {
     }
 
     #[test]
-    fn rejects_multiple_use_same_instruction_nodes() {
+    fn keeps_mixed_instruction_sources_in_declaration_order() {
         let text = manifest_with_instructions(
-            r#"      claude { local { path "CLAUDE.base.md" } }
-      codex {
-        use-same-instruction "claude"
-        use-same-instruction "claude"
+            r#"      claude {
+        local { path "b.md" }
+        git { url "https://example.com/r"; branch "main"; path "a.md" }
+        gist { id "2decf6c462d9b4418f2"; revision "468aac8caed5f0c3b859b8286968e2c78e2b8760"; file "c.md" }
+        local { path "a.md" }
       }"#,
             "",
         );
-        assert_eq!(codes(parse(&text)), [DiagnosticCode::ManifestShape]);
+        let described: Vec<String> =
+            instruction_references(&parse(&text).unwrap(), TargetAi::Claude)
+                .iter()
+                .map(SourceReference::describe)
+                .collect();
+        assert_eq!(
+            described,
+            [
+                "local `b.md`",
+                "git `https://example.com/r` branch `main` path `a.md`",
+                "gist `2decf6c462d9b4418f2` revision `468aac8caed5f0c3b859b8286968e2c78e2b8760` file `c.md`",
+                "local `a.md`",
+            ]
+        );
     }
 
     #[test]
-    fn rejects_combining_use_same_instruction_with_a_source_reference_block() {
+    fn expands_use_same_instruction_at_its_position_each_time_it_appears() {
         let text = manifest_with_instructions(
-            r#"      claude { local { path "CLAUDE.base.md" } }
-      codex {
+            r#"      codex {
+        local { path "first.md" }
         use-same-instruction "claude"
-        local { path "AGENTS.base.md" }
+        local { path "between.md" }
+        use-same-instruction "claude"
+      }
+      claude { local { path "a.md" }; local { path "b.md" } }"#,
+            "",
+        );
+        let manifest = parse(&text).unwrap();
+        assert_eq!(
+            instruction_references(&manifest, TargetAi::Codex),
+            ["first.md", "a.md", "b.md", "between.md", "a.md", "b.md"].map(local)
+        );
+        assert_eq!(
+            instruction_references(&manifest, TargetAi::Claude),
+            ["a.md", "b.md"].map(local)
+        );
+    }
+
+    #[test]
+    fn rejects_an_instruction_target_without_sources() {
+        for body in ["      claude", "      claude {}"] {
+            assert_eq!(
+                codes(parse(&manifest_with_instructions(body, ""))),
+                [DiagnosticCode::ManifestShape],
+                "`{body}`"
+            );
+        }
+    }
+
+    #[test]
+    fn reports_every_invalid_node_of_an_instruction_list_by_position() {
+        let text = manifest_with_instructions(
+            r#"      claude {
+        local {}
+        local { path "ok.md" }
+        bogus {}
       }"#,
             "",
         );
-        assert_eq!(codes(parse(&text)), [DiagnosticCode::ManifestShape]);
+        let messages: Vec<String> = parse(&text)
+            .unwrap_err()
+            .into_iter()
+            .map(|d| d.message)
+            .collect();
+        assert_eq!(messages.len(), 2, "{messages:?}");
+        assert!(messages[0].contains("instruction `claude` (node #1)"));
+        assert!(messages[1].contains("instruction `claude` (node #3)"));
+    }
+
+    fn warnings(instructions_body: &str) -> Vec<String> {
+        parse(&manifest_with_instructions(instructions_body, ""))
+            .unwrap()
+            .warnings()
+            .iter()
+            .map(|w| w.to_string())
+            .collect()
+    }
+
+    #[test]
+    fn warns_once_per_repeated_reference_naming_every_position() {
+        assert_eq!(
+            warnings(
+                r#"      claude {
+        local { path "a.md" }
+        git { url "https://example.com/r"; branch "main"; path "g.md" }
+        local { path "a.md" }
+        local { path "a.md" }
+        git { url "https://example.com/r"; branch "main"; path "g.md" }
+      }"#
+            ),
+            [
+                "warning[duplicate-instruction-source]: instruction `claude`: sources #1, #3 and #4 are the same reference (local `a.md`); the document is included more than once",
+                "warning[duplicate-instruction-source]: instruction `claude`: sources #2 and #5 are the same reference (git `https://example.com/r` branch `main` path `g.md`); the document is included more than once",
+            ]
+        );
+    }
+
+    #[test]
+    fn does_not_warn_about_references_that_differ_in_any_field() {
+        assert_eq!(
+            warnings(
+                r#"      claude {
+        git { url "https://example.com/r"; branch "main"; path "a.md" }
+        git { url "https://example.com/r"; tag "main"; path "a.md" }
+        git { url "https://example.com/r"; branch "main"; path "b.md" }
+        git { url "https://example.com/other"; branch "main"; path "a.md" }
+        local { path "a.md" }
+        local { path "./a.md" }
+      }"#
+            ),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn does_not_warn_about_a_target_that_is_not_generated() {
+        // Only `consumer.claude` is declared, so the repeated Codex sources are never composed.
+        assert_eq!(
+            warnings(r#"      codex { local { path "a.md" }; local { path "a.md" } }"#),
+            Vec::<String>::new()
+        );
     }
 
     #[test]

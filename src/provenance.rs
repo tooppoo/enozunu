@@ -29,22 +29,41 @@ pub struct ProvenanceRecord {
 pub struct ProvenanceEntry {
     pub source_name: String,
     pub kind: String,
-    pub source: ProvenanceSource,
+    #[serde(flatten)]
+    pub origin: EntryOrigin,
     pub target_ai: String,
     pub target_path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub overrides: Option<AppliedFrontmatter>,
-    /// The manifest whose provider declaration introduced the source, as one of the `manifest_chain` objects; present only when the run uses `extends`.
-    /// It records where the declaration came from and never replaces `source`, which stays the source's own identity.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub declared_in: Option<ProvenanceSource>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub instruction_override_history: Vec<InstructionOverride>,
 }
 
+/// What an entry was produced from; the artifact kind alone decides the shape.
+///
+/// An instruction always records a `sources` array, even for one source, so readers dispatch on `kind` instead of probing which field is present.
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub enum EntryOrigin {
+    /// A Skill or an agent, copied from exactly one source.
+    Copied(DeclaredSource),
+    /// An instruction, composed from its sources in this order.
+    Composed { sources: Vec<DeclaredSource> },
+}
+
+#[derive(Debug, Serialize)]
+pub struct DeclaredSource {
+    pub source: ProvenanceSource,
+    /// The manifest whose provider declaration introduced the source, as one of the `manifest_chain` objects; present only when the run uses `extends`.
+    /// It records where the declaration came from and never replaces `source`, which stays the source's own identity.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub declared_in: Option<ProvenanceSource>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct InstructionOverride {
-    pub replaced: ProvenanceSource,
+    /// The manifests whose sources were effective until this replacement, base first.
+    pub replaced: Vec<ProvenanceSource>,
     pub replacement: ProvenanceSource,
 }
 
@@ -130,6 +149,13 @@ pub fn write(project_root: &Path, record: &ProvenanceRecord) -> Result<(), Diagn
 mod tests {
     use super::*;
 
+    fn copied(source: ProvenanceSource) -> EntryOrigin {
+        EntryOrigin::Copied(DeclaredSource {
+            source,
+            declared_in: None,
+        })
+    }
+
     fn sample_record() -> ProvenanceRecord {
         ProvenanceRecord {
             version: 1,
@@ -138,29 +164,27 @@ mod tests {
                 ProvenanceEntry {
                     source_name: "demo".to_owned(),
                     kind: "skill".to_owned(),
-                    source: ProvenanceSource::Git {
+                    origin: copied(ProvenanceSource::Git {
                         url: "https://example.com/repo".to_owned(),
                         selector: ProvenanceGitSelector::Branch("main".to_owned()),
                         path: "skills/demo".to_owned(),
                         resolved_revision: "abc123".to_owned(),
-                    },
+                    }),
                     target_ai: "claude".to_owned(),
                     target_path: ".claude/skills/demo".to_owned(),
                     overrides: None,
-                    declared_in: None,
                     instruction_override_history: Vec::new(),
                 },
                 ProvenanceEntry {
                     source_name: "local-demo".to_owned(),
                     kind: "skill".to_owned(),
-                    source: ProvenanceSource::Local {
+                    origin: copied(ProvenanceSource::Local {
                         path: "../sibling/skills/demo".to_owned(),
                         resolved_path: "/canonical/sibling/skills/demo".to_owned(),
-                    },
+                    }),
                     target_ai: "claude".to_owned(),
                     target_path: ".claude/skills/local-demo".to_owned(),
                     overrides: None,
-                    declared_in: None,
                     instruction_override_history: Vec::new(),
                 },
             ],
@@ -171,12 +195,12 @@ mod tests {
     fn serializes_a_tag_selector_under_the_shared_tagged_shape() {
         let tmp = tempfile::tempdir().unwrap();
         let mut record = sample_record();
-        record.entries[0].source = ProvenanceSource::Git {
+        record.entries[0].origin = copied(ProvenanceSource::Git {
             url: "https://example.com/repo".to_owned(),
             selector: ProvenanceGitSelector::Tag("v1.0.0".to_owned()),
             path: "skills/demo".to_owned(),
             resolved_revision: "abc123".to_owned(),
-        };
+        });
         write(tmp.path(), &record).unwrap();
 
         let written = fs::read_to_string(tmp.path().join(PROVENANCE_REL_PATH)).unwrap();

@@ -12,7 +12,7 @@ use crate::skill_override::Operation;
 pub enum ArtifactKind {
     Skill,
     Agent,
-    /// A generated root repository instruction file (`CLAUDE.md` / `AGENTS.md`), composed from a base document source and the target's Skill usage rules instead of copied verbatim.
+    /// A generated root repository instruction file (`CLAUDE.md` / `AGENTS.md`), composed from base document sources and the target's Skill usage rules instead of copied verbatim.
     Instruction,
 }
 
@@ -37,18 +37,27 @@ impl ArtifactKind {
     }
 }
 
-/// One selected source and the project-relative target-AI-native path it materializes to.
+/// One artifact and the project-relative target-AI-native path it materializes to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlannedMaterialization {
     pub source_name: String,
     pub kind: ArtifactKind,
-    pub reference: SourceReference,
+    /// Exactly one source for a Skill or an agent; one or more, in output order, for an instruction.
+    pub sources: Vec<PlannedSource>,
     pub target_ai: TargetAi,
     pub target_rel_path: String,
     pub skill_overrides: Vec<Operation>,
+    pub instruction_override_history: Vec<InstructionOverride>,
+}
+
+/// One source an artifact is materialized from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedSource {
+    pub reference: SourceReference,
     /// The manifest layer whose provider declaration introduced the source; its `local` paths resolve from that manifest.
     pub declared_in: LayerId,
-    pub instruction_override_history: Vec<InstructionOverride>,
+    /// How diagnostics name this source: the artifact, plus the position and reference when the artifact has several sources.
+    pub label: String,
 }
 
 /// The project-relative native path a target AI reads an artifact of `kind` named `name` from.
@@ -135,7 +144,11 @@ fn plan_target(
         planned.push(PlannedMaterialization {
             source_name: decl.name.clone(),
             kind: ArtifactKind::Skill,
-            reference: decl.reference.clone(),
+            sources: vec![PlannedSource {
+                reference: decl.reference.clone(),
+                declared_in: decl.declared_in,
+                label: format!("skill `{}`", decl.name),
+            }],
             target_ai: target,
             target_rel_path: target_rel_path(target, ArtifactKind::Skill, &decl.name),
             skill_overrides: consumer
@@ -143,7 +156,6 @@ fn plan_target(
                 .get(&usage.name)
                 .cloned()
                 .unwrap_or_default(),
-            declared_in: decl.declared_in,
             instruction_override_history: Vec::new(),
         });
     }
@@ -158,27 +170,49 @@ fn plan_target(
         planned.push(PlannedMaterialization {
             source_name: decl.name.clone(),
             kind: ArtifactKind::Agent,
-            reference: decl.reference.clone(),
+            sources: vec![PlannedSource {
+                reference: decl.reference.clone(),
+                declared_in: decl.declared_in,
+                label: format!("agent `{}`", decl.name),
+            }],
             target_ai: target,
             target_rel_path: target_rel_path(target, ArtifactKind::Agent, &decl.name),
             skill_overrides: Vec::new(),
-            declared_in: decl.declared_in,
             instruction_override_history: Vec::new(),
         });
     }
 
     // An instruction materializes only when both sides opted in: the target consumer exists (this function runs per declared target) and its base document source is declared. A source without a consumer stays unresolved, like an unselected Skill.
-    if let Some(source) = manifest.provider.instructions.get(target) {
+    if let Some(instruction) = manifest.provider.instructions.get(target) {
+        // The declaration has no user-defined name, so the provider child node name is the artifact's identity, in diagnostics and provenance alike.
+        let source_name = target.as_str().to_owned();
+        let several = instruction.sources.len() > 1;
+        let sources = instruction
+            .sources
+            .iter()
+            .enumerate()
+            .map(|(index, source)| PlannedSource {
+                reference: source.reference.clone(),
+                declared_in: source.declared_in,
+                label: if several {
+                    format!(
+                        "instruction `{source_name}` source #{} ({})",
+                        index + 1,
+                        source.reference.describe()
+                    )
+                } else {
+                    format!("instruction `{source_name}`")
+                },
+            })
+            .collect();
         planned.push(PlannedMaterialization {
-            // The declaration has no user-defined name, so the provider child node name is the source identity, in diagnostics and provenance alike.
-            source_name: target.as_str().to_owned(),
+            source_name,
             kind: ArtifactKind::Instruction,
-            reference: source.reference.clone(),
+            sources,
             target_ai: target,
             target_rel_path: target_rel_path(target, ArtifactKind::Instruction, target.as_str()),
             skill_overrides: Vec::new(),
-            declared_in: source.declared_in,
-            instruction_override_history: source.override_history.clone(),
+            instruction_override_history: instruction.override_history.clone(),
         });
     }
 }
@@ -217,7 +251,7 @@ enozunu config-version=1 {
         assert_eq!(planned[1].target_rel_path, ".claude/skills/local-used");
         assert_eq!(planned[2].target_rel_path, ".claude/agents/helper.md");
         assert_eq!(
-            planned[1].reference,
+            planned[1].sources[0].reference,
             SourceReference::Local {
                 path: "../sibling/s/local-used".to_owned()
             }
@@ -481,9 +515,15 @@ enozunu config-version=1 {
             .expect("a Codex instruction is planned");
 
         // The reused source reference is shared, so both targets resolve the same commit and dedupe.
-        assert_eq!(codex.reference, claude.reference);
         assert_eq!(
-            codex.reference,
+            codex.sources,
+            [PlannedSource {
+                label: "instruction `codex`".to_owned(),
+                ..claude.sources[0].clone()
+            }]
+        );
+        assert_eq!(
+            codex.sources[0].reference,
             SourceReference::Git {
                 url: "https://example.com/r".to_owned(),
                 selector: GitSelector::Branch("main".to_owned()),
@@ -611,15 +651,18 @@ enozunu config-version=1 {
         let entry = |path: &str| PlannedMaterialization {
             source_name: "a".to_owned(),
             kind: ArtifactKind::Skill,
-            reference: SourceReference::Git {
-                url: "https://example.com/r".to_owned(),
-                selector: GitSelector::Branch("main".to_owned()),
-                path: path.to_owned(),
-            },
+            sources: vec![PlannedSource {
+                reference: SourceReference::Git {
+                    url: "https://example.com/r".to_owned(),
+                    selector: GitSelector::Branch("main".to_owned()),
+                    path: path.to_owned(),
+                },
+                declared_in: crate::manifest::LayerId::ROOT,
+                label: "skill `a`".to_owned(),
+            }],
             target_ai: TargetAi::Claude,
             target_rel_path: ".claude/skills/a".to_owned(),
             skill_overrides: Vec::new(),
-            declared_in: crate::manifest::LayerId::ROOT,
             instruction_override_history: Vec::new(),
         };
 

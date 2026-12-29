@@ -229,7 +229,8 @@ fn main() -> ExitCode {
             let manifest_path = manifest.unwrap_or_else(|| project_root.join(MANIFEST_FILE_NAME));
             // Only an `extends` chain with a Git or Gist source ever reaches the resolver.
             let resolver = CommandGitResolver::new(project_root.join(".enozunu/cache"));
-            enozunu::load_manifest(&manifest_path, &resolver).map(|_| {
+            enozunu::load_manifest(&manifest_path, &resolver).map(|manifest| {
+                print_warnings(&manifest.warnings());
                 println!("{} is valid", manifest_path.display());
             })
         }
@@ -251,6 +252,7 @@ fn main() -> ExitCode {
             };
             enozunu::run_materialize(&manifest_path, &project_root, &resolver, lock_mode).map(
                 |outcome| {
+                    print_warnings(&outcome.warnings);
                     for entry in &outcome.entries {
                         // The target AI is named explicitly: a Codex Skill materializes to `.agents/skills/`, whose prefix does not itself read as "codex".
                         println!(
@@ -259,7 +261,12 @@ fn main() -> ExitCode {
                             entry.source_name,
                             entry.target_ai.as_str(),
                             entry.target_rel_path,
-                            entry.origin.describe()
+                            entry
+                                .origins
+                                .iter()
+                                .map(|origin| origin.describe())
+                                .collect::<Vec<_>>()
+                                .join(", ")
                         );
                     }
                     println!(
@@ -300,5 +307,12 @@ fn main() -> ExitCode {
 fn report(diags: &[Diagnostic]) {
     for diag in diags {
         eprintln!("{diag}");
+    }
+}
+
+/// Warnings go to stderr, like errors, so stdout stays the command's result.
+fn print_warnings(warnings: &[enozunu::diagnostics::Warning]) {
+    for warning in warnings {
+        eprintln!("{warning}");
     }
 }

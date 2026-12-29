@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use crate::diagnostics::{Diagnostic, DiagnosticCode};
 use crate::manifest::{GistArtifactSelector, SourceReference};
-use crate::plan::{ArtifactKind, PlannedMaterialization};
+use crate::plan::{ArtifactKind, PlannedMaterialization, PlannedSource};
 use crate::skill_override;
 
 /// A materialization whose source shape and path containment are already verified.
@@ -17,7 +17,8 @@ use crate::skill_override;
 /// Separating checking from execution lets the pipeline validate every entry before the first write, so an invalid manifest does not leave the target half-updated.
 #[derive(Debug, Clone)]
 pub struct CheckedMaterialization {
-    pub source_abs: PathBuf,
+    /// The verified path of each planned source, in order.
+    pub source_abs: Vec<PathBuf>,
     pub target_abs: PathBuf,
     pub kind: ArtifactKind,
     /// Content prepared before any target writes. `None` copies the source verbatim.
@@ -28,6 +29,15 @@ pub struct CheckedMaterialization {
 pub enum RenderedContent {
     Instruction(String),
     SkillFrontmatter(Vec<u8>),
+}
+
+/// Where one planned source resolves from.
+#[derive(Debug, Clone, Copy)]
+pub struct SourceBase<'a> {
+    /// The exported content root for Git and Gist references and, for local references, the directory of the manifest that declared the source.
+    pub dir: &'a Path,
+    /// Set when the declaring manifest was itself read from a Git or Gist source: a local source must then stay inside that source's canonical content root, so an inherited remote manifest cannot reach outside the content it was fetched with.
+    pub local_root: Option<&'a Path>,
 }
 
 pub(crate) fn override_diagnostic(
@@ -51,51 +61,54 @@ pub(crate) fn override_diagnostic(
     )
 }
 
-/// Verifies the source artifact for `entry` without touching the target.
+/// Verifies every source artifact for `entry` without touching the target, reporting every source that fails.
 ///
-/// `source_base` is the exported content root for Git and Gist references and, for local references, the directory of the manifest that declared the source.
-/// `local_root` is set when that manifest was itself read from a Git or Gist source: a local source must then stay inside that source's canonical content root, so an inherited remote manifest cannot reach outside the content it was fetched with.
+/// `bases` pairs with `entry.sources`.
 /// `planned_target_rel_paths` lists every target path the current run will write; local sources are checked for overlap against all of them, because any of those writes could destroy an overlapping local source mid-run.
 pub fn check(
     entry: &PlannedMaterialization,
-    source_base: &Path,
-    local_root: Option<&Path>,
+    bases: &[SourceBase],
     project_root: &Path,
     planned_target_rel_paths: &[String],
-) -> Result<CheckedMaterialization, Diagnostic> {
-    let mut checked = check_source(
-        entry,
-        source_base,
-        local_root,
-        project_root,
-        planned_target_rel_paths,
-    )
-    .map_err(|diag| {
-        if entry.skill_overrides.is_empty() {
-            diag
-        } else {
-            override_diagnostic(entry, diag)
+) -> Result<CheckedMaterialization, Vec<Diagnostic>> {
+    // Execution replaces a symlink at the final target component itself (see the replace-semantics ADR), so the write target is the declared path, never its canonical form: writing through the canonical form would overwrite the symlink's destination — possibly outside the project root — instead of the symlink.
+    let target_abs = project_root.join(&entry.target_rel_path);
+
+    let mut source_abs = Vec::new();
+    let mut diags = Vec::new();
+    for (source, base) in entry.sources.iter().zip(bases) {
+        match check_source(
+            entry.kind,
+            source,
+            base,
+            project_root,
+            planned_target_rel_paths,
+        ) {
+            Ok(path) => source_abs.push(path),
+            Err(diag) if entry.skill_overrides.is_empty() => diags.push(diag),
+            Err(diag) => diags.push(override_diagnostic(entry, diag)),
         }
-    })?;
+    }
+    if !diags.is_empty() {
+        return Err(diags);
+    }
+
+    let mut rendered = None;
     if !entry.skill_overrides.is_empty() {
-        let rendered = (|| {
-            let source =
-                fs::read(checked.source_abs.join(skill_override::FILE)).map_err(io_diag)?;
+        let content = (|| {
+            let source = fs::read(source_abs[0].join(skill_override::FILE)).map_err(io_diag)?;
             skill_override::apply(&source, &entry.skill_overrides)
                 .map_err(|reason| Diagnostic::new(DiagnosticCode::ArtifactShape, reason))
         })()
-        .map_err(|diag| override_diagnostic(entry, diag))?;
-        checked.rendered = Some(RenderedContent::SkillFrontmatter(rendered));
+        .map_err(|diag| vec![override_diagnostic(entry, diag)])?;
+        rendered = Some(RenderedContent::SkillFrontmatter(content));
     }
 
     // A root instruction file replaces an existing regular file or symlink under its declared ownership, but never a directory: deleting a directory tree to place a generated file exceeds that ownership, so summon fails instead.
     if entry.kind == ArtifactKind::Instruction
-        && checked
-            .target_abs
-            .symlink_metadata()
-            .is_ok_and(|m| m.is_dir())
+        && target_abs.symlink_metadata().is_ok_and(|m| m.is_dir())
     {
-        return Err(Diagnostic::new(
+        return Err(vec![Diagnostic::new(
             DiagnosticCode::UnsafePath,
             format!(
                 "{} `{}`: target path `{}` is a directory; refusing to replace a directory with a generated file; remove or relocate the directory, then rerun `enozunu summon`",
@@ -103,35 +116,39 @@ pub fn check(
                 entry.source_name,
                 entry.target_rel_path
             ),
-        ));
+        )]);
     }
 
-    Ok(checked)
+    Ok(CheckedMaterialization {
+        source_abs,
+        target_abs,
+        kind: entry.kind,
+        rendered,
+    })
 }
 
+/// Verifies one source and returns its canonical path.
 fn check_source(
-    entry: &PlannedMaterialization,
-    source_base: &Path,
-    local_root: Option<&Path>,
+    kind: ArtifactKind,
+    source: &PlannedSource,
+    base: &SourceBase,
     project_root: &Path,
     planned_target_rel_paths: &[String],
-) -> Result<CheckedMaterialization, Diagnostic> {
-    match &entry.reference {
-        SourceReference::Git { path, .. } => {
-            check_git_source(entry, path, source_base, project_root)
-        }
+) -> Result<PathBuf, Diagnostic> {
+    match &source.reference {
+        SourceReference::Git { path, .. } => check_git_source(kind, &source.label, path, base.dir),
         SourceReference::Local { path } => check_local_source(
-            entry,
+            kind,
+            &source.label,
             path,
-            source_base,
-            local_root,
+            base,
             project_root,
             planned_target_rel_paths,
         ),
         SourceReference::Gist { selector, .. } => match selector {
-            GistArtifactSelector::Root => check_gist_root_source(entry, source_base, project_root),
+            GistArtifactSelector::Root => check_gist_root_source(&source.label, base.dir),
             GistArtifactSelector::File { path } => {
-                check_gist_file_source(entry, path, source_base, project_root)
+                check_gist_file_source(&source.label, path, base.dir)
             }
         },
     }
@@ -140,11 +157,7 @@ fn check_source(
 /// Verifies a Gist Skill artifact: the exported revision root itself.
 ///
 /// The root is the artifact, so shape checks apply to it directly: it must be a directory containing a regular-file `SKILL.md`, and the tree follows the same symlink policy as every other Skill source.
-fn check_gist_root_source(
-    entry: &PlannedMaterialization,
-    content_root: &Path,
-    project_root: &Path,
-) -> Result<CheckedMaterialization, Diagnostic> {
+fn check_gist_root_source(label: &str, content_root: &Path) -> Result<PathBuf, Diagnostic> {
     let root_canon = content_root.canonicalize().map_err(|e| {
         Diagnostic::new(
             DiagnosticCode::Io,
@@ -155,29 +168,18 @@ fn check_gist_root_source(
     if !root_canon.is_dir() {
         return Err(Diagnostic::new(
             DiagnosticCode::ArtifactShape,
-            format!(
-                "skill `{}`: gist revision root is not a directory",
-                entry.source_name
-            ),
+            format!("{label}: gist revision root is not a directory"),
         ));
     }
     if !root_canon.join("SKILL.md").is_file() {
         return Err(Diagnostic::new(
             DiagnosticCode::ArtifactShape,
-            format!(
-                "skill `{}`: gist revision root does not contain SKILL.md",
-                entry.source_name
-            ),
+            format!("{label}: gist revision root does not contain SKILL.md"),
         ));
     }
-    reject_symlinks(&root_canon, &entry.source_name)?;
+    reject_symlinks(&root_canon, label)?;
 
-    Ok(CheckedMaterialization {
-        source_abs: root_canon,
-        target_abs: project_root.join(&entry.target_rel_path),
-        kind: entry.kind,
-        rendered: None,
-    })
+    Ok(root_canon)
 }
 
 /// Verifies a file-shaped Gist artifact inside its exported content root.
@@ -186,11 +188,10 @@ fn check_gist_root_source(
 /// Containment is enforced after canonicalization, so a symlink whose target escapes the exported content is rejected even though Git transport produced it.
 /// Diagnostics name the entry's actual artifact kind, so a failure of any file-shaped kind is never reported as a different kind's.
 fn check_gist_file_source(
-    entry: &PlannedMaterialization,
+    label: &str,
     file: &str,
     content_root: &Path,
-    project_root: &Path,
-) -> Result<CheckedMaterialization, Diagnostic> {
+) -> Result<PathBuf, Diagnostic> {
     let root_canon = content_root.canonicalize().map_err(|e| {
         Diagnostic::new(
             DiagnosticCode::Io,
@@ -203,9 +204,7 @@ fn check_gist_file_source(
         Diagnostic::new(
             DiagnosticCode::SourcePathNotFound,
             format!(
-                "{} `{}`: gist file `{}` does not exist in the resolved revision",
-                entry.kind.as_str(),
-                entry.source_name,
+                "{label}: gist file `{}` does not exist in the resolved revision",
                 file
             ),
         )
@@ -216,9 +215,7 @@ fn check_gist_file_source(
         return Err(Diagnostic::new(
             DiagnosticCode::UnsafePath,
             format!(
-                "{} `{}`: gist file `{}` escapes the resolved revision",
-                entry.kind.as_str(),
-                entry.source_name,
+                "{label}: gist file `{}` escapes the resolved revision",
                 file
             ),
         ));
@@ -228,29 +225,19 @@ fn check_gist_file_source(
     if !source_canon.is_file() {
         return Err(Diagnostic::new(
             DiagnosticCode::ArtifactShape,
-            format!(
-                "{} `{}`: gist file `{}` is not a regular file",
-                entry.kind.as_str(),
-                entry.source_name,
-                file
-            ),
+            format!("{label}: gist file `{}` is not a regular file", file),
         ));
     }
 
-    Ok(CheckedMaterialization {
-        source_abs: source_canon,
-        target_abs: project_root.join(&entry.target_rel_path),
-        kind: entry.kind,
-        rendered: None,
-    })
+    Ok(source_canon)
 }
 
 fn check_git_source(
-    entry: &PlannedMaterialization,
+    kind: ArtifactKind,
+    label: &str,
     source_path: &str,
     content_root: &Path,
-    project_root: &Path,
-) -> Result<CheckedMaterialization, Diagnostic> {
+) -> Result<PathBuf, Diagnostic> {
     let checkout_canon = content_root.canonicalize().map_err(|e| {
         Diagnostic::new(
             DiagnosticCode::Io,
@@ -263,9 +250,7 @@ fn check_git_source(
         Diagnostic::new(
             DiagnosticCode::ArtifactShape,
             format!(
-                "{} `{}`: source path `{}` does not exist in the resolved repository",
-                entry.kind.as_str(),
-                entry.source_name,
+                "{label}: source path `{}` does not exist in the resolved repository",
                 source_path
             ),
         )
@@ -276,33 +261,26 @@ fn check_git_source(
         return Err(Diagnostic::new(
             DiagnosticCode::UnsafePath,
             format!(
-                "{} `{}`: source path `{}` escapes the resolved repository",
-                entry.kind.as_str(),
-                entry.source_name,
+                "{label}: source path `{}` escapes the resolved repository",
                 source_path
             ),
         ));
     }
 
-    check_artifact_shape(entry, &source_canon, source_path)?;
+    check_artifact_shape(kind, label, &source_canon, source_path)?;
 
-    Ok(CheckedMaterialization {
-        source_abs: source_canon,
-        target_abs: project_root.join(&entry.target_rel_path),
-        kind: entry.kind,
-        rendered: None,
-    })
+    Ok(source_canon)
 }
 
 fn check_local_source(
-    entry: &PlannedMaterialization,
+    kind: ArtifactKind,
+    label: &str,
     source_path: &str,
-    manifest_dir: &Path,
-    local_root: Option<&Path>,
+    base: &SourceBase,
     project_root: &Path,
     planned_target_rel_paths: &[String],
-) -> Result<CheckedMaterialization, Diagnostic> {
-    let manifest_dir_canon = manifest_dir.canonicalize().map_err(|e| {
+) -> Result<PathBuf, Diagnostic> {
+    let manifest_dir_canon = base.dir.canonicalize().map_err(|e| {
         Diagnostic::new(
             DiagnosticCode::Io,
             format!("failed to resolve manifest directory: {e}"),
@@ -317,9 +295,7 @@ fn check_local_source(
             return Err(Diagnostic::new(
                 DiagnosticCode::UnsafePath,
                 format!(
-                    "{} `{}`: local source path `{}` is a symlink; symlinked sources are not materialized",
-                    entry.kind.as_str(),
-                    entry.source_name,
+                    "{label}: local source path `{}` is a symlink; symlinked sources are not materialized",
                     source_path
                 ),
             ));
@@ -329,9 +305,7 @@ fn check_local_source(
             return Err(Diagnostic::new(
                 DiagnosticCode::ArtifactShape,
                 format!(
-                    "{} `{}`: local source path `{}` does not exist (resolved from the manifest directory)",
-                    entry.kind.as_str(),
-                    entry.source_name,
+                    "{label}: local source path `{}` does not exist (resolved from the manifest directory)",
                     source_path
                 ),
             ));
@@ -342,24 +316,20 @@ fn check_local_source(
         Diagnostic::new(
             DiagnosticCode::Io,
             format!(
-                "{} `{}`: failed to resolve local source path `{}`: {e}",
-                entry.kind.as_str(),
-                entry.source_name,
+                "{label}: failed to resolve local source path `{}`: {e}",
                 source_path
             ),
         )
     })?;
 
     // Canonicalization resolves symlinked ancestors too, so this also rejects an escape through a link inside the remote content.
-    if let Some(root) = local_root
+    if let Some(root) = base.local_root
         && !source_canon.starts_with(root)
     {
         return Err(Diagnostic::new(
             DiagnosticCode::UnsafePath,
             format!(
-                "{} `{}`: local source path `{}` escapes the content of the source that provides its declaring manifest",
-                entry.kind.as_str(),
-                entry.source_name,
+                "{label}: local source path `{}` escapes the content of the source that provides its declaring manifest",
                 source_path
             ),
         ));
@@ -378,26 +348,15 @@ fn check_local_source(
             return Err(Diagnostic::new(
                 DiagnosticCode::UnsafePath,
                 format!(
-                    "{} `{}`: local source path `{}` overlaps the materialization target `{}`",
-                    entry.kind.as_str(),
-                    entry.source_name,
-                    source_path,
-                    target_rel_path
+                    "{label}: local source path `{}` overlaps the materialization target `{}`",
+                    source_path, target_rel_path
                 ),
             ));
         }
     }
-    // Execution replaces a symlink at the final target component itself (see the replace-semantics ADR), so the write target is the declared path, never its canonical form: writing through the canonical form would overwrite the symlink's destination — possibly outside the project root — instead of the symlink.
-    let target_abs = project_canon.join(&entry.target_rel_path);
+    check_artifact_shape(kind, label, &source_canon, source_path)?;
 
-    check_artifact_shape(entry, &source_canon, source_path)?;
-
-    Ok(CheckedMaterialization {
-        source_abs: source_canon,
-        target_abs,
-        kind: entry.kind,
-        rendered: None,
-    })
+    Ok(source_canon)
 }
 
 /// Resolves a target path for overlap comparison so the comparison matches execution's delete-and-write semantics.
@@ -456,21 +415,17 @@ fn canonicalize_target(path: &Path) -> Result<PathBuf, Diagnostic> {
 /// Shape checks shared by Git and local sources: validation is shape-based, not origin-based.
 /// See docs/design/adr/20260708T104202Z_no-source-origin-validation.md.
 fn check_artifact_shape(
-    entry: &PlannedMaterialization,
+    kind: ArtifactKind,
+    label: &str,
     source_canon: &Path,
     source_path: &str,
 ) -> Result<(), Diagnostic> {
     // Every file-shaped kind shares one check, and the report names the entry's actual kind, so a future file-shaped kind's failure is never reported as another kind's.
-    if entry.kind.is_file_shaped() {
+    if kind.is_file_shaped() {
         if !source_canon.is_file() {
             return Err(Diagnostic::new(
                 DiagnosticCode::ArtifactShape,
-                format!(
-                    "{} `{}`: source path `{}` is not a file",
-                    entry.kind.as_str(),
-                    entry.source_name,
-                    source_path
-                ),
+                format!("{label}: source path `{}` is not a file", source_path),
             ));
         }
         return Ok(());
@@ -479,22 +434,19 @@ fn check_artifact_shape(
     if !source_canon.is_dir() {
         return Err(Diagnostic::new(
             DiagnosticCode::ArtifactShape,
-            format!(
-                "skill `{}`: source path `{}` is not a directory",
-                entry.source_name, source_path
-            ),
+            format!("{label}: source path `{}` is not a directory", source_path),
         ));
     }
     if !source_canon.join("SKILL.md").is_file() {
         return Err(Diagnostic::new(
             DiagnosticCode::ArtifactShape,
             format!(
-                "skill `{}`: source directory `{}` does not contain SKILL.md",
-                entry.source_name, source_path
+                "{label}: source directory `{}` does not contain SKILL.md",
+                source_path
             ),
         ));
     }
-    reject_symlinks(source_canon, &entry.source_name)
+    reject_symlinks(source_canon, label)
 }
 
 /// Writes a checked materialization to its target path.
@@ -511,7 +463,7 @@ pub fn execute(checked: &CheckedMaterialization) -> Result<(), Diagnostic> {
         fs::create_dir_all(parent).map_err(io_diag)?;
         let temporary = tempfile::tempdir_in(parent).map_err(io_diag)?;
         let staged = temporary.path().join("skill");
-        copy_dir(&checked.source_abs, &staged)?;
+        copy_dir(&checked.source_abs[0], &staged)?;
         let skill_file = staged.join(skill_override::FILE);
         let permissions = skill_file
             .symlink_metadata()
@@ -536,10 +488,10 @@ pub fn execute(checked: &CheckedMaterialization) -> Result<(), Diagnostic> {
     if let Some(RenderedContent::Instruction(content)) = &checked.rendered {
         fs::write(target, content).map_err(io_diag)
     } else if checked.kind.is_file_shaped() {
-        fs::copy(&checked.source_abs, target).map_err(io_diag)?;
+        fs::copy(&checked.source_abs[0], target).map_err(io_diag)?;
         Ok(())
     } else {
-        copy_dir(&checked.source_abs, target)
+        copy_dir(&checked.source_abs[0], target)
     }
 }
 
@@ -561,7 +513,7 @@ fn copy_dir(source: &Path, target: &Path) -> Result<(), Diagnostic> {
 /// Symlinks inside a Skill source are rejected outright.
 /// Following them could copy content from outside the checkout, and reproducing them could point generated output outside the target root.
 /// Shared with `add-skill`'s pre-write validation so a source it accepts is one summon will accept.
-pub(crate) fn reject_symlinks(dir: &Path, source_name: &str) -> Result<(), Diagnostic> {
+pub(crate) fn reject_symlinks(dir: &Path, label: &str) -> Result<(), Diagnostic> {
     for entry in fs::read_dir(dir).map_err(io_diag)? {
         let entry = entry.map_err(io_diag)?;
         let file_type = entry.file_type().map_err(io_diag)?;
@@ -569,14 +521,13 @@ pub(crate) fn reject_symlinks(dir: &Path, source_name: &str) -> Result<(), Diagn
             return Err(Diagnostic::new(
                 DiagnosticCode::UnsafePath,
                 format!(
-                    "skill `{}`: source contains a symlink at `{}`; symlinks are not materialized",
-                    source_name,
+                    "{label}: source contains a symlink at `{}`; symlinks are not materialized",
                     entry.path().display()
                 ),
             ));
         }
         if file_type.is_dir() {
-            reject_symlinks(&entry.path(), source_name)?;
+            reject_symlinks(&entry.path(), label)?;
         }
     }
     Ok(())
@@ -612,56 +563,54 @@ mod tests {
         }
     }
 
-    fn planned(kind: ArtifactKind, path: &str) -> PlannedMaterialization {
+    fn planned_source(kind: ArtifactKind, reference: SourceReference) -> PlannedMaterialization {
         PlannedMaterialization {
             source_name: "demo".to_owned(),
             kind,
-            reference: SourceReference::Git {
+            sources: vec![PlannedSource {
+                reference,
+                declared_in: crate::manifest::LayerId::ROOT,
+                label: format!("{} `demo`", kind.as_str()),
+            }],
+            target_ai: TargetAi::Claude,
+            target_rel_path: target_rel_path(kind),
+            skill_overrides: Vec::new(),
+            instruction_override_history: Vec::new(),
+        }
+    }
+
+    fn planned(kind: ArtifactKind, path: &str) -> PlannedMaterialization {
+        planned_source(
+            kind,
+            SourceReference::Git {
                 url: "https://example.com/repo".to_owned(),
                 selector: GitSelector::Branch("main".to_owned()),
                 path: path.to_owned(),
             },
-            target_ai: TargetAi::Claude,
-            target_rel_path: target_rel_path(kind),
-            skill_overrides: Vec::new(),
-            declared_in: crate::manifest::LayerId::ROOT,
-            instruction_override_history: Vec::new(),
-        }
+        )
     }
 
     fn planned_local(kind: ArtifactKind, path: &str) -> PlannedMaterialization {
-        PlannedMaterialization {
-            source_name: "demo".to_owned(),
+        planned_source(
             kind,
-            reference: SourceReference::Local {
+            SourceReference::Local {
                 path: path.to_owned(),
             },
-            target_ai: TargetAi::Claude,
-            target_rel_path: target_rel_path(kind),
-            skill_overrides: Vec::new(),
-            declared_in: crate::manifest::LayerId::ROOT,
-            instruction_override_history: Vec::new(),
-        }
+        )
     }
 
     fn planned_gist(kind: ArtifactKind, selector: GistArtifactSelector) -> PlannedMaterialization {
-        PlannedMaterialization {
-            source_name: "demo".to_owned(),
+        planned_source(
             kind,
-            reference: SourceReference::Gist {
+            SourceReference::Gist {
                 id: GistId::parse("aa5a315d61ae9438b18d").unwrap(),
                 revision: CommitSha::parse("468aac8caed5f0c3b859b8286968e2c78e2b8760").unwrap(),
                 selector,
             },
-            target_ai: TargetAi::Claude,
-            target_rel_path: target_rel_path(kind),
-            skill_overrides: Vec::new(),
-            declared_in: crate::manifest::LayerId::ROOT,
-            instruction_override_history: Vec::new(),
-        }
+        )
     }
 
-    /// Wraps `check` with a single-entry run whose only planned target is the entry's own.
+    /// Wraps `check` with a single-source, single-entry run whose only planned target is the entry's own.
     fn check_single(
         entry: &PlannedMaterialization,
         source_base: &Path,
@@ -669,11 +618,17 @@ mod tests {
     ) -> Result<CheckedMaterialization, Diagnostic> {
         check(
             entry,
-            source_base,
-            None,
+            &[SourceBase {
+                dir: source_base,
+                local_root: None,
+            }],
             project_root,
             std::slice::from_ref(&entry.target_rel_path),
         )
+        .map_err(|mut diags| {
+            assert_eq!(diags.len(), 1, "{diags:?}");
+            diags.remove(0)
+        })
     }
 
     #[test]
@@ -860,7 +815,7 @@ mod tests {
         let entry = planned_local(ArtifactKind::Skill, "../sibling/skills/demo");
         let checked = check_single(&entry, &manifest_dir, &manifest_dir).unwrap();
 
-        assert_eq!(checked.source_abs, sibling_skill.canonicalize().unwrap());
+        assert_eq!(checked.source_abs, [sibling_skill.canonicalize().unwrap()]);
     }
 
     #[test]
@@ -1300,10 +1255,12 @@ mod tests {
 
         // The source is valid on its own, but another entry in the same run materializes over it.
         let entry = planned_local(ArtifactKind::Skill, ".claude/skills/other");
-        let diag = check(
+        let diags = check(
             &entry,
-            tmp.path(),
-            None,
+            &[SourceBase {
+                dir: tmp.path(),
+                local_root: None,
+            }],
             tmp.path(),
             &[
                 entry.target_rel_path.clone(),
@@ -1312,7 +1269,7 @@ mod tests {
         )
         .unwrap_err();
 
-        assert_eq!(diag.code, DiagnosticCode::UnsafePath);
+        assert_eq!(diags[0].code, DiagnosticCode::UnsafePath);
     }
 
     #[test]
@@ -1340,7 +1297,7 @@ mod tests {
     fn execute_reports_io_failure_for_a_missing_source() {
         let tmp = tempfile::tempdir().unwrap();
         let checked = CheckedMaterialization {
-            source_abs: tmp.path().join("missing-skill"),
+            source_abs: vec![tmp.path().join("missing-skill")],
             target_abs: tmp.path().join("project/.claude/skills/demo"),
             kind: ArtifactKind::Skill,
             rendered: None,

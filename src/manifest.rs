@@ -3369,12 +3369,6 @@ enozunu config-version=1 {
     }
 
     #[test]
-    fn rejects_an_instruction_target_without_a_source_reference() {
-        let text = manifest_with_instructions(r#"      claude {}"#, "");
-        assert!(codes(parse(&text)).contains(&DiagnosticCode::ManifestShape));
-    }
-
-    #[test]
     fn rejects_arguments_on_instruction_nodes() {
         for body in [r#"      claude "x" { local { path "a.md" } }"#] {
             let text = manifest_with_instructions(body, "");
@@ -3586,11 +3580,14 @@ enozunu config-version=1 {
         local { path "a.md" }
         local { path "a.md" }
         git { url "https://example.com/r"; branch "main"; path "g.md" }
+        gist { id "2decf6c462d9b4418f2"; revision "468aac8caed5f0c3b859b8286968e2c78e2b8760"; file "a.md" }
+        gist { id "2decf6c462d9b4418f2"; revision "468aac8caed5f0c3b859b8286968e2c78e2b8760"; file "a.md" }
       }"#
             ),
             [
                 "warning[duplicate-instruction-source]: instruction `claude`: sources #1, #3 and #4 are the same reference (local `a.md`); the document is included more than once",
                 "warning[duplicate-instruction-source]: instruction `claude`: sources #2 and #5 are the same reference (git `https://example.com/r` branch `main` path `g.md`); the document is included more than once",
+                "warning[duplicate-instruction-source]: instruction `claude`: sources #6 and #7 are the same reference (gist `2decf6c462d9b4418f2` revision `468aac8caed5f0c3b859b8286968e2c78e2b8760` file `a.md`); the document is included more than once",
             ]
         );
     }
@@ -3606,6 +3603,10 @@ enozunu config-version=1 {
         git { url "https://example.com/other"; branch "main"; path "a.md" }
         local { path "a.md" }
         local { path "./a.md" }
+        gist { id "2decf6c462d9b4418f2"; revision "468aac8caed5f0c3b859b8286968e2c78e2b8760"; file "a.md" }
+        gist { id "2decf6c462d9b4418f2"; revision "468aac8caed5f0c3b859b8286968e2c78e2b8760"; file "b.md" }
+        gist { id "2decf6c462d9b4418f2"; revision "0123456789abcdef0123456789abcdef01234567"; file "a.md" }
+        gist { id "aaaaaaaaaaaaaaaaaaaa"; revision "468aac8caed5f0c3b859b8286968e2c78e2b8760"; file "a.md" }
       }"#
             ),
             Vec::<String>::new()

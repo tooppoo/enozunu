@@ -664,3 +664,45 @@ enozunu config-version=1 {{
         .collect();
     assert_eq!(types, ["gist", "local", "git"]);
 }
+
+#[test]
+fn a_fetch_failure_names_the_failing_source_of_a_multi_source_instruction() {
+    let (_p, root) = project_with(&[], &[]);
+    fs::write(root.join("local.md"), "# Local\n").unwrap();
+    let manifest_path = root.join("enozunu.kdl");
+    let gist = format!(r#"gist {{ id "{GIST_ID}"; revision "{REVISION}"; file "gist.md" }}"#);
+    let git = r#"git { url "https://example.com/r"; branch "main"; path "git.md" }"#;
+    let failure = |sources: &str| {
+        fs::write(
+            &manifest_path,
+            format!(
+                "enozunu config-version=1 {{\nprovider {{ instructions {{ claude {{ {sources} }} }} }}\nconsumer {{ claude {{}} }}\n}}"
+            ),
+        )
+        .unwrap();
+        let transport = FakeTransport::failing(GitError::Fetch("unreachable".to_owned()));
+        let diags =
+            run_materialize(&manifest_path, &root, &transport, LockMode::Locked).unwrap_err();
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert!(!root.join("CLAUDE.md").exists());
+        (diags[0].code, diags[0].message.clone())
+    };
+
+    let local = r#"local { path "local.md" }"#;
+    let (code, message) = failure(&format!("{local}; {git}"));
+    assert_eq!(code, DiagnosticCode::GitResolution);
+    assert_eq!(
+        message,
+        "instruction `claude` source #2 (git `https://example.com/r` branch `main` path `git.md`): unreachable"
+    );
+
+    let (code, message) = failure(&format!("{local}; {gist}"));
+    assert_eq!(code, DiagnosticCode::GistFetch);
+    let prefix = format!(
+        "instruction `claude` source #2 (gist `{GIST_ID}` revision `{REVISION}` file `gist.md`): "
+    );
+    assert!(message.starts_with(&prefix), "{message}");
+
+    // A single source needs no position.
+    assert_eq!(failure(git).1, "unreachable");
+}

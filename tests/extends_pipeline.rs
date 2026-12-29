@@ -369,9 +369,11 @@ enozunu config-version=1 {{
     let generated = ws.read("project/CLAUDE.md");
     ws.write("config-repo/extra.md", "# Changed\n");
     ws.commit("config-repo", "changed");
-    ws.summon_with(&resolver, LockMode::Frozen).unwrap();
+    let frozen = ws.summon_with(&resolver, LockMode::Frozen).unwrap();
+    assert_eq!(frozen.warnings, outcome.warnings);
     assert_eq!(ws.read("project/CLAUDE.md"), generated);
-    ws.summon_with(&resolver, LockMode::Update).unwrap();
+    let updated = ws.summon_with(&resolver, LockMode::Update).unwrap();
+    assert_eq!(updated.warnings, outcome.warnings);
     assert_eq!(
         ws.read("project/CLAUDE.md"),
         generated.replace("# Extra", "# Changed")

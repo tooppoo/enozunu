@@ -2,7 +2,7 @@
 
 - Status: Accepted
 - Created: 2026-12-19T06:01:00Z
-- Amended by: [Compose Root Instructions from an Ordered Source List](20261229T031947Z_ordered-instruction-sources.md), which turns an instruction source into an ordered list and changes its provenance shape
+- Amended by: [Compose Root Instructions from an Ordered Source List](20261229T031947Z_ordered-instruction-sources.md), which turns an instruction source into an ordered list, makes a plain redeclaration append to it, and changes its provenance shape
 
 ## Context
 
@@ -24,7 +24,7 @@ A manifest declares at most one root-level `extends` holding exactly one `git`, 
 
 Each manifest is parsed as a layer with layer-local validation; a layer may be a fragment. Layers compose from the deepest base to the root manifest:
 
-- provider merge keys (`skill <name>`, `agent <name>`, `instruction claude|codex`) may be declared once per chain; a redeclaration is an error even when identical, naming both manifests, except for explicit instruction source replacement
+- provider merge keys (`skill <name>`, `agent <name>`, `instruction claude|codex`) may be declared once per chain; a redeclaration is an error even when identical, naming both manifests, except for explicit instruction source replacement (instruction targets now append: [ordered source list ADR](20261229T031947Z_ordered-instruction-sources.md#extends))
 - consumer `use-skills` / `use-agents` concatenate in chain order, keeping every `when`
 - instruction sources alone can be replaced explicitly, per issue #96; removal, generic merge strategies, and implicit last-wins are unsupported
 

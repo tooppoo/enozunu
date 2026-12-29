@@ -37,7 +37,9 @@ The record version becomes `2`. [The Git exact revision selector ADR](20260712T1
 
 ### `extends`
 
-Until inherited lists compose, redeclaring an inherited instruction target without `override=#true` stays an error, and `override=#true` replaces the whole inherited list. Issue #100 changes the plain redeclaration to append in a follow-up change.
+Redeclaring an inherited instruction target was an error unless it set `override=#true`. A plain redeclaration (`override` omitted or `#false`) now appends to the inherited list, base first, and `override=#true` replaces the whole list. Redeclaring a Skill or an agent stays an error, because its name identifies one source rather than a list.
+
+An alias expands before the layers compose. In a derived manifest that appends `project.md` to `claude` and declares `codex { use-same-instruction "claude" }`, Codex gets `project.md` without the documents `claude` inherits. A later manifest that extends or replaces `claude` does not change an inherited alias either. This keeps the meaning of each manifest independent of its descendants, as [the `extends` ADR](20261219T060100Z_manifest-inheritance-with-extends.md) requires.
 
 ## Non-Goals
 
@@ -69,6 +71,7 @@ Rejected because the output would no longer follow from the declared order alone
 ### Negative Consequences
 
 - Every project gets a one-time provenance diff on the next `summon`.
+- A derived manifest that redeclares an inherited instruction target by mistake is no longer rejected; it generates both documents.
 - A strict CI cannot fail on warnings until an option for that exists.
 
 ### Neutral Consequences

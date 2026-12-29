@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "id": "append-inherited-instructions",
+  "revision": 1,
+  "intent": "Let a project add its own instructions to the ones it inherits, without copying the shared list",
+  "outcome": "In a manifest that uses extends, declaring provider.instructions.<target> that a base already declares now appends its sources after the inherited ones; it was an error before. override=#true replaces the whole inherited list, including sources appended by several manifests. use-same-instruction still reuses only what the named target declares in the same manifest, so it does not include that target's inherited sources. Redeclaring an inherited Skill or agent remains an error.",
+  "sources": [
+    "issue:100"
+  ],
+  "relations": {
+    "ordered-instruction-sources": "extends"
+  }
+}

@@ -2,6 +2,7 @@
 
 - Status: Accepted
 - Created: 2026-12-19T06:01:00Z
+- Amended by: [Compose Root Instructions from an Ordered Source List](20261229T031947Z_ordered-instruction-sources.md), which turns an instruction source into an ordered list and changes its provenance shape
 
 ## Context
 

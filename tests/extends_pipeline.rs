@@ -148,7 +148,7 @@ enozunu config-version=1 {
         .unwrap();
     assert_eq!(entry["source_name"], "claude");
     assert_eq!(
-        entry["source"]["resolved_path"],
+        entry["sources"][0]["source"]["resolved_path"],
         ws.dir.join("shared/CLAUDE.base.md").display().to_string()
     );
 }
@@ -1225,12 +1225,18 @@ enozunu config-version=1 {
     let provenance: serde_json::Value =
         serde_json::from_str(&ws.read("project/.enozunu/provenance.json")).unwrap();
     let declared_in = |name: &str| {
-        provenance["entries"]
+        let entry = provenance["entries"]
             .as_array()
             .unwrap()
             .iter()
             .find(|e| e["source_name"] == name)
-            .unwrap()["declared_in"]["resolved_path"]
+            .unwrap();
+        // An instruction records its sources as a list; a Skill or an agent is its own single source.
+        let declared = match entry["kind"].as_str().unwrap() {
+            "instruction" => &entry["sources"][0],
+            _ => entry,
+        };
+        declared["declared_in"]["resolved_path"]
             .as_str()
             .unwrap()
             .to_owned()
@@ -1371,13 +1377,13 @@ enozunu config-version=1 {
         .iter()
         .find(|e| e["source_name"] == "claude")
         .unwrap();
-    assert_eq!(claude["source"]["path"], "project.md");
-    assert_eq!(claude["declared_in"], p["manifest_chain"][2]);
+    assert_eq!(claude["sources"][0]["source"]["path"], "project.md");
+    assert_eq!(claude["sources"][0]["declared_in"], p["manifest_chain"][2]);
     assert_eq!(
         claude["instruction_override_history"],
         serde_json::json!([
-            {"replaced": p["manifest_chain"][0], "replacement": p["manifest_chain"][1]},
-            {"replaced": p["manifest_chain"][1], "replacement": p["manifest_chain"][2]}
+            {"replaced": [p["manifest_chain"][0]], "replacement": p["manifest_chain"][1]},
+            {"replaced": [p["manifest_chain"][1]], "replacement": p["manifest_chain"][2]}
         ])
     );
     let codex = p["entries"]

@@ -25,6 +25,33 @@ impl fmt::Display for Diagnostic {
     }
 }
 
+/// A finding that does not stop the command: the output is still produced and the exit status is unaffected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Warning {
+    pub code: WarningCode,
+    pub message: String,
+}
+
+impl fmt::Display for Warning {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "warning[{}]: {}", self.code.as_str(), self.message)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WarningCode {
+    /// One generated instruction file includes the same source reference more than once.
+    DuplicateInstructionSource,
+}
+
+impl WarningCode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            WarningCode::DuplicateInstructionSource => "duplicate-instruction-source",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiagnosticCode {
     /// The manifest is not syntactically valid KDL.

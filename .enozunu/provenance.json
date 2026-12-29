@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "entries": [
     {
       "source_name": "grilling",
@@ -356,16 +356,20 @@
     {
       "source_name": "claude",
       "kind": "instruction",
-      "source": {
-        "type": "git",
-        "url": "https://github.com/tooppoo/catalog-agent-tools",
-        "selector": {
-          "type": "branch",
-          "value": "main"
-        },
-        "path": "instructions/base.md",
-        "resolved_revision": "603a20b3e64c161e47740f22fc008c05bc194b82"
-      },
+      "sources": [
+        {
+          "source": {
+            "type": "git",
+            "url": "https://github.com/tooppoo/catalog-agent-tools",
+            "selector": {
+              "type": "branch",
+              "value": "main"
+            },
+            "path": "instructions/base.md",
+            "resolved_revision": "603a20b3e64c161e47740f22fc008c05bc194b82"
+          }
+        }
+      ],
       "target_ai": "claude",
       "target_path": "CLAUDE.md"
     },
@@ -612,16 +616,20 @@
     {
       "source_name": "codex",
       "kind": "instruction",
-      "source": {
-        "type": "git",
-        "url": "https://github.com/tooppoo/catalog-agent-tools",
-        "selector": {
-          "type": "branch",
-          "value": "main"
-        },
-        "path": "instructions/base.md",
-        "resolved_revision": "603a20b3e64c161e47740f22fc008c05bc194b82"
-      },
+      "sources": [
+        {
+          "source": {
+            "type": "git",
+            "url": "https://github.com/tooppoo/catalog-agent-tools",
+            "selector": {
+              "type": "branch",
+              "value": "main"
+            },
+            "path": "instructions/base.md",
+            "resolved_revision": "603a20b3e64c161e47740f22fc008c05bc194b82"
+          }
+        }
+      ],
       "target_ai": "codex",
       "target_path": "AGENTS.md"
     }

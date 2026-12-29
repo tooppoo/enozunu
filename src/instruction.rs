@@ -1,6 +1,6 @@
-//! Renders root repository instruction files from a base document and Skill usage rules.
+//! Renders root repository instruction files from base documents and Skill usage rules.
 //!
-//! This module is pure composition: it decodes and normalizes the base document and projects `SkillUsage` declarations into fixed sentence forms. It does not resolve sources, inspect the manifest, or touch the filesystem; those belong to the resolution and materialization layers.
+//! This module is pure composition: it decodes and normalizes the base documents and projects `SkillUsage` declarations into fixed sentence forms. It does not resolve sources, inspect the manifest, or touch the filesystem; those belong to the resolution and materialization layers.
 //! The composition rules are fixed by issue #38 and the root repository instructions ADR (docs/design/adr/20260803T172859Z_generate-root-repository-instructions-from-manifest.md): no template syntax, no evaluation of `when` values, verbatim insertion only.
 
 use crate::manifest::SkillUsage;
@@ -19,35 +19,36 @@ pub enum RenderError {
     InvalidUtf8 { valid_up_to: usize },
 }
 
-/// Composes the generated root instruction file from the base document bytes and the target's Skill selections.
+/// Decodes one base document and normalizes its line endings to LF, dropping trailing line terminators.
+///
+/// Everything else is kept verbatim, including leading blank lines, a byte order mark, or a marker comment already in the document: each document is content, never interpreted.
+pub fn decode_document(bytes: &[u8]) -> Result<String, RenderError> {
+    let text = std::str::from_utf8(bytes).map_err(|e| RenderError::InvalidUtf8 {
+        valid_up_to: e.valid_up_to(),
+    })?;
+    // CRLF first so its LF is not doubled, then lone CR.
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    Ok(text.trim_end_matches('\n').to_owned())
+}
+
+/// Composes the generated root instruction file from the decoded base documents and the target's Skill selections.
 ///
 /// The output is deterministic and fully normalized:
 ///
 /// 1. the fixed generated marker;
-/// 2. the base document, when non-empty, with line endings normalized to LF and trailing line terminators dropped;
+/// 2. every non-empty base document, in the given order;
 /// 3. the fixed Skill usage section, when at least one Skill is selected.
 ///
 /// Sections are separated by exactly one blank line and the output ends with exactly one LF.
-/// An empty base document and an empty selection are both valid; the corresponding section is omitted rather than rendered empty.
-/// Base-document emptiness is judged after normalization and trailing-terminator dropping, so a base of only line terminators counts as empty instead of producing a blank section.
-pub fn render(base_document: &[u8], usages: &[SkillUsage]) -> Result<String, RenderError> {
-    let base = std::str::from_utf8(base_document).map_err(|e| RenderError::InvalidUtf8 {
-        valid_up_to: e.valid_up_to(),
-    })?;
-
-    // CRLF first so its LF is not doubled, then lone CR; the base document's inner content is otherwise preserved verbatim.
-    let base = base.replace("\r\n", "\n").replace('\r', "\n");
-    let base = base.trim_end_matches('\n');
-
+/// An empty base document and an empty selection are both valid; the corresponding section is omitted rather than rendered empty. A document of only line terminators decodes to an empty one.
+pub fn render(documents: &[String], usages: &[SkillUsage]) -> String {
     let mut sections: Vec<String> = vec![GENERATED_MARKER.to_owned()];
-    if !base.is_empty() {
-        sections.push(base.to_owned());
-    }
+    sections.extend(documents.iter().filter(|d| !d.is_empty()).cloned());
     if !usages.is_empty() {
         sections.push(skill_usage_section(usages));
     }
 
-    Ok(format!("{}\n", sections.join("\n\n")))
+    format!("{}\n", sections.join("\n\n"))
 }
 
 /// The fixed `## Skill usage` section: one rule per selection, or one rule per `when` of a selection.
@@ -74,6 +75,11 @@ fn skill_usage_section(usages: &[SkillUsage]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Decodes and composes one base document, the shape every single-source manifest produces.
+    fn render(base_document: &[u8], usages: &[SkillUsage]) -> Result<String, RenderError> {
+        Ok(super::render(&[decode_document(base_document)?], usages))
+    }
 
     fn usage(name: &str, whens: &[&str]) -> SkillUsage {
         SkillUsage {
@@ -274,5 +280,46 @@ enozunu config-version=1 {{
             "- Always use the `a` skill.\n\
              - Always use the `b` skill.\n"
         ));
+    }
+
+    #[test]
+    fn joins_documents_in_order_with_one_blank_line_and_one_marker_and_usage_section() {
+        let documents: Vec<String> = [
+            b"# One\r\n\r\ninner  \r\n\r\n\r\n".as_slice(),
+            b"",
+            b"\n\n",
+            b"# Two",
+        ]
+        .iter()
+        .map(|bytes| decode_document(bytes).unwrap())
+        .collect();
+        assert_eq!(
+            super::render(&documents, &[usage("review", &[])]),
+            "<!-- Generated by enozunu. Do not edit directly. -->\n\
+             \n\
+             # One\n\
+             \n\
+             inner  \n\
+             \n\
+             # Two\n\
+             \n\
+             ## Skill usage\n\
+             \n\
+             - Always use the `review` skill.\n"
+        );
+    }
+
+    #[test]
+    fn keeps_document_content_that_resembles_generated_structure() {
+        // Leading blank lines, a byte order mark, an unclosed fence, a marker, and a usage heading are all the author's content.
+        let second = format!("\n\u{feff}```\n{GENERATED_MARKER}\n## Skill usage");
+        let documents = [
+            decode_document(b"one\n").unwrap(),
+            decode_document(second.as_bytes()).unwrap(),
+        ];
+        assert_eq!(
+            super::render(&documents, &[]),
+            format!("{GENERATED_MARKER}\n\none\n\n{second}\n")
+        );
     }
 }

@@ -199,7 +199,7 @@ case "validate rejects use-same-instruction referencing an undeclared target" {
   $ enozunu validate
   assert {
     exit 1
-    stderr text contains "`provider.instructions.codex` `use-same-instruction` references `provider.instructions.claude`, which is not declared"
+    stderr text contains "`provider.instructions.codex` `use-same-instruction` references `provider.instructions.claude`, but `provider.instructions.claude` is not declared"
   }
 }
 
@@ -250,10 +250,7 @@ case "validate rejects a use-same-instruction reference cycle" {
   }
 }
 
-case "validate rejects multiple use-same-instruction nodes in one target" {
-  write <"base.md"> ```
-    # Base
-    ```
+case "validate warns when repeated use-same-instruction nodes repeat a source" {
   write <"enozunu.kdl"> ```
     enozunu config-version=1 {
       provider {
@@ -272,15 +269,15 @@ case "validate rejects multiple use-same-instruction nodes in one target" {
     ```
   $ enozunu validate
   assert {
-    exit 1
-    stderr text contains "at most one is allowed"
+    exit 0
+    stdout text contains "is valid"
+    stderr text equals ```
+      warning[duplicate-instruction-source]: instruction `codex`: sources #1 and #2 are the same reference (local `base.md`); the document is included more than once
+      ```
   }
 }
 
-case "validate rejects combining use-same-instruction with a source reference block" {
-  write <"base.md"> ```
-    # Base
-    ```
+case "validate accepts use-same-instruction next to a source reference block" {
   write <"enozunu.kdl"> ```
     enozunu config-version=1 {
       provider {
@@ -288,7 +285,7 @@ case "validate rejects combining use-same-instruction with a source reference bl
           claude { local { path "base.md" } }
           codex {
             use-same-instruction "claude"
-            local { path "base.md" }
+            local { path "codex.md" }
           }
         }
       }
@@ -299,7 +296,8 @@ case "validate rejects combining use-same-instruction with a source reference bl
     ```
   $ enozunu validate
   assert {
-    exit 1
-    stderr text contains "must not combine `use-same-instruction` with a source reference block"
+    exit 0
+    stdout text contains "is valid"
+    stderr empty
   }
 }

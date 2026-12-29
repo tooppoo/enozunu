@@ -389,7 +389,8 @@ fn check_skill_directory(abs: &Path, skill_id: &str, input: &str) -> Result<(), 
     }
     // The same tree walk summon runs later, so a symlink anywhere in the source — including a
     // symlinked SKILL.md — is rejected now instead of surfacing at materialization time.
-    crate::materialize::reject_symlinks(abs, skill_id).map_err(|d| vec![d])?;
+    crate::materialize::reject_symlinks(abs, &format!("skill `{skill_id}`"))
+        .map_err(|d| vec![d])?;
     // `symlink_metadata`, not `is_file`: the walk above already rejected a symlinked SKILL.md,
     // and this check must not follow links when judging what the directory itself contains.
     if !abs

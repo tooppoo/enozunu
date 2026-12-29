@@ -605,7 +605,7 @@ fn parse_extends(
 
 /// Composes manifest layers, ordered from the deepest base to the root, into the effective manifest.
 ///
-/// Composition is additive by default; instruction sources may explicitly replace an inherited source of the same target.
+/// Composition is additive by default; a layer may explicitly replace the instruction sources its target inherits.
 /// References are validated per layer against what that layer and its bases declare, never against the final composition, so a base can never depend on a manifest that extends it.
 /// `describe` names a layer in diagnostics; it is only consulted for a chain of more than one layer.
 pub fn compose(
@@ -719,9 +719,9 @@ struct LayerScope {
     chain: bool,
 }
 
-/// Appends provider declarations and applies explicit instruction replacements.
+/// Adds one layer's provider declarations to the composition of its bases.
 ///
-/// The merge key is the artifact kind plus its identity: the source name for Skills and agents, the target AI for instruction sources.
+/// A Skill or agent name identifies one source, so declaring it again is an error. An instruction target identifies an ordered list, so declaring it again appends to the inherited list, or replaces the whole list with `override=#true`.
 fn merge_provider(
     provider: &mut Provider,
     layer_id: LayerId,
@@ -767,11 +767,7 @@ fn merge_provider(
                 DiagnosticCode::ManifestShape,
                 format!("{}`provider.instructions.{}` sets `override=#true` but has no inherited instruction source", scope.prefix, ai.as_str()),
             )),
-            (false, Some(existing)) => diags.push(redeclared(
-                &format!("`provider.instructions.{}`", ai.as_str()),
-                describe(existing.sources[0].declared_in),
-                describe(layer_id),
-            )),
+            (false, Some(existing)) => existing.sources.extend(source.sources),
             (false, None) => *slot = Some(source),
         }
     }
@@ -4556,14 +4552,14 @@ enozunu config-version=1 {
     }
 
     #[test]
-    fn an_inherited_provider_declaration_cannot_be_redeclared_even_identically() {
+    fn an_inherited_skill_or_agent_cannot_be_redeclared_even_identically() {
         let result = compose_chain(&[
             BASE_PROVIDER,
             r#"
 enozunu config-version=1 {
   provider {
     skills { skill "a" { local { path "skills/a" } } }
-    instructions { claude { local { path "CLAUDE.base.md" } } }
+    agents { agent "x" { local { path "agents/x.md" } } }
   }
   consumer { claude {} }
 }
@@ -4580,7 +4576,7 @@ enozunu config-version=1 {
             messages,
             [
                 "skill source `a` is declared in both layer 1 and layer 0; `extends` composes additively, so an inherited declaration cannot be redeclared or overridden",
-                "`provider.instructions.claude` is declared in both layer 1 and layer 0; `extends` composes additively, so an inherited declaration cannot be redeclared or overridden",
+                "agent source `x` is declared in both layer 1 and layer 0; `extends` composes additively, so an inherited declaration cannot be redeclared or overridden",
             ]
         );
     }

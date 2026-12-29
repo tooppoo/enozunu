@@ -627,21 +627,23 @@ Every manifest in the chain needs the root node and a supported `config-version`
 
 ### Additive Composition
 
-The chain is composed from the deepest base to the root manifest. Composition is additive by default:
+The chain is composed from the deepest base to the root manifest. Composition is additive:
 
 - Skill and agent declarations from every manifest are combined. Declaring `provider.skills.<name>` or `provider.agents.<name>` twice in the chain is an error, even if both declarations are identical; the error names both declaring manifests.
-- `provider.instructions.<target>` source lists are concatenated in chain order, base first, unless a manifest [replaces the inherited list](#extend-or-replace-inherited-instruction-sources).
+- `provider.instructions.<target>` source lists are concatenated in chain order, base first; see [Adding to Inherited Instructions](#adding-to-inherited-instructions).
 - Each target's `use-skills` and `use-agents` declarations are concatenated in chain order, base first. Every `when` is kept in order and reaches the generated root instructions; nothing is merged or dropped.
 - Selecting the same Skill or agent for the same target in two manifests of the chain is an error, whether or not either selection carries `when`. Inside one manifest, a repeated selection stays valid, per [Selection Node Aggregation](#selection-node-aggregation).
 - Skill frontmatter overrides combine per target and Skill; an override on a key that an inherited manifest already overrides is an error.
 
-Inherited declarations and selections cannot be removed or excluded. The only replacement is the explicit instruction override below.
+Inherited declarations and selections cannot be removed, excluded, or replaced.
 
-References point only toward the base. Each manifest's consumer may reference only providers declared in the same manifest or in the manifests it extends, and a `when` rule needs an instruction source for its target declared in the same manifest or one it extends. A base can therefore never depend on a declaration added by a manifest that extends it; this is checked per manifest, not only on the final composition.
+References point only toward the base. Each manifest's consumer may select only Skills and agents declared in the same manifest or in the manifests it extends. A base can therefore never depend on a Skill or agent added by a manifest that extends it; this is checked per manifest, not only on the final composition.
+
+A `when` rule names no source, so it is checked on the effective manifest instead: its target needs an instruction source declared anywhere in the chain. A shared manifest can thus declare `when` rules and leave the instructions to the project.
 
 Root instruction generation follows [Root Instructions](#root-instructions) on the effective manifest: the effective `provider.instructions.<target>` plus the target's effective Skill usages in chain order. An inherited instruction source is materialized only when the effective manifest declares the matching consumer target, and is otherwise neither resolved nor locked.
 
-### Extend or Replace Inherited Instruction Sources
+### Adding to Inherited Instructions
 
 Declaring an instruction target that a base already declares appends to the inherited list:
 
@@ -668,31 +670,15 @@ enozunu config-version=1 {
 
 `CLAUDE.md` contains the shared `team.md` followed by the project's `project.md`. `AGENTS.md` contains only `project.md`: `use-same-instruction` reuses what `claude` declares in the same manifest, not what `claude` inherits. To give Codex the shared document too, declare it for `codex` in the shared manifest.
 
-Use the KDL boolean property `override=#true` on `provider.instructions.claude` or `provider.instructions.codex` to replace the entire inherited source list for that target instead.
+An inherited alias works the same way: it keeps the sources it resolved to in its own manifest, even when a later manifest extends the target it named.
 
-```kdl
-enozunu config-version=1 {
-  extends { local { path "../shared/enozunu.kdl" } }
-  provider {
-    instructions {
-      claude override=#true {
-        local { path "instructions/project.md" }
-      }
-      codex override=#true {
-        use-same-instruction "claude"
-      }
-    }
-  }
-  consumer {
-    claude {}
-    codex {}
-  }
-}
-```
+#### Using Different Instructions
 
-This example assumes the shared effective manifest declares both instruction targets. Each replacement requires an inherited declaration of its own target. The property defaults to `#false`, which appends. Repeating a target in one manifest or repeating provider blocks containing instruction declarations, non-boolean values, unknown target properties, and the `override` property on any other node are invalid.
+An inherited instruction source cannot be replaced or removed. To let projects choose their instructions, split the shared manifest in two: one with the Skills and their `when` rules but no instructions, and one that extends it and adds the shared instructions.
 
-A replacement can use `git`, `local`, `gist`, or `use-same-instruction`. Aliases still resolve within their declaring layer, including sibling overrides, and inherited aliases retain the sources they already resolved to, even when a later manifest extends or replaces the target they named. Each replacement is processed base first, with local paths resolved from the source's declaring manifest. Inherited Skill and agent usages, including every `when` in order, still apply. A replaced source is resolved and locked only if another effective declaration uses it. See [provenance](generated-output.md#inspecting-provenance).
+A project that wants the shared instructions extends the second. A project that writes its own extends the first and declares `provider.instructions.<target>` itself; the inherited `when` rules appear in its generated file. For a complete setup, see "a project uses its own instructions with inherited skills" in [the runnable examples](../../examples/README.md).
+
+The `override` property of version 0.9.0, which replaced inherited instruction sources, is no longer supported and is rejected. See [the ADR](../design/adr/20261229T083439Z_split-manifests-instead-of-instruction-override.md).
 
 ### Paths in Inherited Manifests
 
@@ -729,7 +715,7 @@ arbitrary manifest path references for cross-target reuse
 reusing a whole consumer target as one unit
 identity-based deduplication, override, or deep merge of reused declarations
 multiple direct bases for one manifest (multiple inheritance)
-overriding inherited declarations other than explicit instruction source replacements, removing inherited declarations or selections, or choosing a merge strategy
+overriding or removing inherited declarations or selections, or choosing a merge strategy
 manifest-specific source fields such as integrity
 manifest registries, discovery, version ranges, or latest selectors for extends
 lock files of inherited manifests
@@ -782,7 +768,7 @@ v0.0.x should reject:
 - repeated consumer or target blocks containing Skill overrides
 - missing, malformed, ambiguous, or non-mapping frontmatter on a Skill with an override, and failed source expectations
 - `when` values that are empty, carry surrounding whitespace, span multiple lines, or declare properties or children
-- `when` rules whose target has no declared instruction source
+- `when` rules whose target has no instruction source in the effective manifest
 - instruction base documents that are not valid UTF-8
 - a directory occupying a root instruction target path
 - `use-same-*` nodes that do not carry exactly one string target argument, or that declare properties or a child block
@@ -794,9 +780,10 @@ v0.0.x should reject:
 - `extends` manifests that are missing, directories, symlinks, or not valid UTF-8
 - `extends` cycles and chains of more than 32 edges
 - a Skill or agent source declared in more than one manifest of a chain
-- instruction overrides without an inherited target, repeated targets within a layer, invalid property values or locations, and unknown instruction target properties
+- properties on instruction targets, and the removed `override` property on any node
+- more than one `provider` block when any of them declares instructions
 - a Skill or agent selected for one target in more than one manifest of a chain
-- a manifest whose consumer references a provider or instruction source declared only in a manifest that extends it
+- a manifest whose consumer selects a Skill or agent declared only in a manifest that extends it
 - a Skill override on a key an inherited manifest already overrides
 - an effective manifest without a `consumer` block
 - `local` paths in a Git or Gist manifest that escape that source's content root

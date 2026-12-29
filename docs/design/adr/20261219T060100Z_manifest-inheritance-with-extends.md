@@ -3,6 +3,7 @@
 - Status: Accepted
 - Created: 2026-12-19T06:01:00Z
 - Amended by: [Compose Root Instructions from an Ordered Source List](20261229T031947Z_ordered-instruction-sources.md), which turns an instruction source into an ordered list, makes a plain redeclaration append to it, and changes its provenance shape
+- Amended by: [Split Manifests Instead of Overriding Inherited Instructions](20261229T083439Z_split-manifests-instead-of-instruction-override.md), which removes the instruction override and checks `when` on the effective manifest
 
 ## Context
 
@@ -33,6 +34,8 @@ References are validated per layer against the providers declared in that layer 
 Single inheritance only; transitive chains are allowed up to 32 edges; cycles are rejected by identity (`url` + resolved revision + `path` for Git, canonical path for local, `id` + `revision` + `file` for Gist).
 
 ### Explicit instruction source replacement (#96)
+
+Removed by [Split Manifests Instead of Overriding Inherited Instructions](20261229T083439Z_split-manifests-instead-of-instruction-override.md).
 
 A derived layer can declare `override=#true` (KDL v2 boolean syntax) on an instruction target only when its ancestors already declare that target. Omission or `#false` keeps additive composition. Same-layer duplicates, missing inherited targets, misplaced properties, and non-boolean values are errors. The new source is resolved by the existing source parser, including layer-local `use-same-instruction`. An inherited alias remains bound to its original source even when the referenced target is replaced later.
 

@@ -6,8 +6,7 @@ document file {
 
     Composition is additive: providers and consumer selections concatenate from
     the deepest base to the root, `local.path` values resolve from the manifest
-    that declared them, and instruction sources append unless they explicitly replace
-    the inherited ones. The shared
+    that declared them, and instruction sources append to the inherited ones. The shared
     manifest lives in a sibling `shared/` directory and the project manifest in
     `project/`, so each case runs enozunu with `--project-root project`.
     ```
@@ -268,14 +267,30 @@ case "add-skill cannot replace a skill source an inherited manifest declares" {
   }
 }
 
-case "explicit instruction replacement keeps inherited usage and supports manifest editing" {
+case "a project writes its own instructions for skills and when rules it inherits" {
+  write <"shared/skills.kdl"> ```
+    enozunu config-version=1 {
+      provider {
+        skills {
+          skill "review" { local { path "skills/review" } }
+        }
+      }
+      consumer {
+        claude {
+          use-skills "review" {
+            when "reviewing a change"
+          }
+        }
+      }
+    }
+    ```
   write <"project/project.md"> "# Project conventions\n"
   write <"project/enozunu.kdl"> ```
     enozunu config-version=1 {
-      extends { local { path "../shared/enozunu.kdl" } }
+      extends { local { path "../shared/skills.kdl" } }
       provider {
         instructions {
-          claude override=#true { local { path "project.md" } }
+          claude { local { path "project.md" } }
           codex { use-same-instruction "claude" }
         }
       }
@@ -318,7 +333,6 @@ case "explicit instruction replacement keeps inherited usage and supports manife
 
       - When reviewing, always use the `review` skill.
       ```
-    file <"project/.enozunu/provenance.json"> text contains "\"instruction_override_history\""
   }
 }
 
@@ -394,27 +408,26 @@ case "a plain instruction declaration appends, and a removed source leaves the n
   }
 }
 
-case "override without an inherited instruction fails before writing" {
+case "the removed override property fails before writing" {
   write <"project/enozunu.kdl"> ```
     enozunu config-version=1 {
       extends { local { path "../shared/enozunu.kdl" } }
       provider {
         instructions {
-          codex override=#true { local { path "project.md" } }
+          claude override=#true { local { path "project.md" } }
         }
       }
-      consumer { codex {} }
     }
     ```
   $ enozunu validate --project-root project
   assert {
     exit 1
-    stderr text contains "no inherited instruction source"
+    stderr text contains "error[manifest-shape]: `override` is not supported"
   }
   $ enozunu summon --project-root project
   assert {
     exit 1
-    stderr text contains "no inherited instruction source"
+    stderr text contains "error[manifest-shape]: `override` is not supported"
     not {
       file <"project/CLAUDE.md"> exists
     }

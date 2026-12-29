@@ -158,18 +158,6 @@ impl InstructionsDecl {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstructionSources {
     pub sources: Vec<InstructionSource>,
-    override_inherited: bool,
-    pub override_history: Vec<InstructionOverride>,
-}
-
-impl InstructionSources {
-    /// The layers that declared these sources, base first, each listed once.
-    fn declaring_layers(&self) -> Vec<LayerId> {
-        let mut layers: Vec<LayerId> = self.sources.iter().map(|s| s.declared_in).collect();
-        // Composition keeps the sources of one layer contiguous, so removing adjacent repeats removes all of them.
-        layers.dedup();
-        layers
-    }
 }
 
 /// One base document source and the manifest layer that declared it.
@@ -188,14 +176,6 @@ impl InstructionSource {
             && (!matches!(self.reference, SourceReference::Local { .. })
                 || self.declared_in == other.declared_in)
     }
-}
-
-/// One explicit replacement of a target's whole inherited source list.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InstructionOverride {
-    /// The layers whose sources were effective until this replacement, base first.
-    pub replaced: Vec<LayerId>,
-    pub replacement: LayerId,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -449,7 +429,7 @@ fn parse_layer_collecting(
     };
 
     check_config_version(root, diags);
-    validate_override_locations(root, &mut Vec::new(), diags);
+    reject_override(root, &mut Vec::new(), diags);
 
     let children = root.children();
     let extends_declared =
@@ -532,30 +512,21 @@ fn parse_layer_collecting(
     ))
 }
 
-/// Reject this property even on nodes whose existing parsers ignore properties.
-fn validate_override_locations<'a>(
-    node: &'a KdlNode,
-    path: &mut Vec<&'a str>,
-    diags: &mut Vec<Diagnostic>,
-) {
+/// Rejects the `override` property, which 0.9.0 accepted on instruction targets, on every node: most node parsers ignore properties, so a leftover one would silently change what the manifest generates.
+fn reject_override<'a>(node: &'a KdlNode, path: &mut Vec<&'a str>, diags: &mut Vec<Diagnostic>) {
     path.push(node.name().value());
-    if node.get("override").is_some()
-        && !matches!(
-            path.as_slice(),
-            ["enozunu", "provider", "instructions", "claude" | "codex"]
-        )
-    {
+    if node.get("override").is_some() {
         diags.push(Diagnostic::new(
             DiagnosticCode::ManifestShape,
             format!(
-                "`override` is only supported on instruction targets; found on `{}`",
+                "`override` is not supported, but is set on `{}`; a declaration only adds to what the manifest inherits, so to use different instructions, extend a manifest that does not declare them, splitting the inherited one if necessary",
                 path.join(".")
             ),
         ));
     }
     if let Some(children) = node.children() {
         for child in children.nodes() {
-            validate_override_locations(child, path, diags);
+            reject_override(child, path, diags);
         }
     }
     path.pop();
@@ -605,8 +576,9 @@ fn parse_extends(
 
 /// Composes manifest layers, ordered from the deepest base to the root, into the effective manifest.
 ///
-/// Composition is additive by default; a layer may explicitly replace the instruction sources its target inherits.
-/// References are validated per layer against what that layer and its bases declare, never against the final composition, so a base can never depend on a manifest that extends it.
+/// Composition is additive.
+/// Skill and agent references are validated per layer against what that layer and its bases declare, never against the final composition, so a base can never depend on a provider a manifest that extends it declares.
+/// A `when` rule names no provider; it only needs some instruction source to be generated with, so that is checked on the final composition.
 /// `describe` names a layer in diagnostics; it is only consulted for a chain of more than one layer.
 pub fn compose(
     layers: Vec<ManifestLayer>,
@@ -636,6 +608,8 @@ fn compose_collecting(
     let mut consumer_declared = false;
     // The layer that first selected each (target, kind, name), so a repeated selection names the manifest it repeats.
     let mut selected_in: Vec<(TargetAi, &str, String, LayerId)> = Vec::new();
+    // Each target a layer declares `when` rules for, with the layer's diagnostic prefix.
+    let mut when_rules: Vec<(TargetAi, String)> = Vec::new();
 
     for layer in layers {
         let scope = LayerScope {
@@ -646,14 +620,7 @@ fn compose_collecting(
             },
             chain,
         };
-        merge_provider(
-            &mut provider,
-            layer.id,
-            layer.provider,
-            describe,
-            &scope,
-            diags,
-        );
+        merge_provider(&mut provider, layer.provider, describe, diags);
         let Some(layer_consumer) = layer.consumer else {
             continue;
         };
@@ -681,6 +648,9 @@ fn compose_collecting(
                 &scope,
                 diags,
             );
+            if target.use_skills.iter().any(|u| !u.whens.is_empty()) {
+                when_rules.push((ai, scope.prefix.clone()));
+            }
             let selections = target
                 .use_skills
                 .iter()
@@ -696,6 +666,23 @@ fn compose_collecting(
             }
             merge_target(slot, target);
         }
+    }
+
+    // A `when` rule only exists in the generated instruction file, so annotating a selection without any base document source for the target would accept syntax the pipeline then ignores.
+    for (ai, prefix) in when_rules {
+        if provider.instructions.get(ai).is_some() {
+            continue;
+        }
+        let target = ai.as_str();
+        let undeclared = if chain {
+            format!("no manifest in the `extends` chain declares `provider.instructions.{target}`")
+        } else {
+            format!("`provider.instructions.{target}` is not declared")
+        };
+        diags.push(Diagnostic::new(
+            DiagnosticCode::ManifestShape,
+            format!("{prefix}`consumer.{target}` declares `when` usage rules, but {undeclared}"),
+        ));
     }
 
     if !consumer_declared {
@@ -721,13 +708,11 @@ struct LayerScope {
 
 /// Adds one layer's provider declarations to the composition of its bases.
 ///
-/// A Skill or agent name identifies one source, so declaring it again is an error. An instruction target identifies an ordered list, so declaring it again appends to the inherited list, or replaces the whole list with `override=#true`.
+/// A Skill or agent name identifies one source, so declaring it again is an error. An instruction target identifies an ordered list, so declaring it again appends to the inherited list.
 fn merge_provider(
     provider: &mut Provider,
-    layer_id: LayerId,
     layer: Provider,
     describe: &dyn Fn(LayerId) -> String,
-    scope: &LayerScope,
     diags: &mut Vec<Diagnostic>,
 ) {
     for (kind, pool, decls) in [
@@ -749,26 +734,12 @@ fn merge_provider(
     }
     let mut layer_instructions = layer.instructions;
     for ai in [TargetAi::Claude, TargetAi::Codex] {
-        let Some(mut source) = layer_instructions.slot(ai).take() else {
+        let Some(declared) = layer_instructions.slot(ai).take() else {
             continue;
         };
-        let slot = provider.instructions.slot(ai);
-        match (source.override_inherited, slot.as_mut()) {
-            (true, Some(existing)) => {
-                source.override_history = std::mem::take(&mut existing.override_history);
-                source.override_history.push(InstructionOverride {
-                    replaced: existing.declaring_layers(),
-                    replacement: layer_id,
-                });
-                source.override_inherited = false;
-                *slot = Some(source);
-            }
-            (true, None) => diags.push(Diagnostic::new(
-                DiagnosticCode::ManifestShape,
-                format!("{}`provider.instructions.{}` sets `override=#true` but has no inherited instruction source", scope.prefix, ai.as_str()),
-            )),
-            (false, Some(existing)) => existing.sources.extend(source.sources),
-            (false, None) => *slot = Some(source),
+        match provider.instructions.slot(ai) {
+            Some(inherited) => inherited.sources.extend(declared.sources),
+            slot => *slot = Some(declared),
         }
     }
 }
@@ -853,19 +824,6 @@ fn validate_target_layer(
         {
             diags.push(repeated_selection(prefix, target, "agent", name, &base));
         }
-    }
-
-    // A `when` rule only exists in the generated instruction file, so annotating a selection without the target's base document source would accept syntax the pipeline then ignores.
-    // Only instruction sources declared up to this layer count, so a base's `when` can never depend on an instruction source a descendant adds.
-    if layer.use_skills.iter().any(|u| !u.whens.is_empty())
-        && provider.instructions.get(ai).is_none()
-    {
-        diags.push(Diagnostic::new(
-            DiagnosticCode::ManifestShape,
-            format!(
-                "{prefix}`consumer.{target}` declares `when` usage rules, but `provider.instructions.{target}` is not declared{declared_scope}"
-            ),
-        ));
     }
 }
 
@@ -971,7 +929,6 @@ fn parse_provider(node: &KdlNode, layer: LayerId, diags: &mut Vec<Diagnostic>) -
 struct InstructionsParsed {
     claude: Option<Vec<SequenceItem<SourceReference>>>,
     codex: Option<Vec<SequenceItem<SourceReference>>>,
-    override_inherited: [bool; 2],
 }
 
 impl InstructionsParsed {
@@ -1037,19 +994,16 @@ fn parse_instructions(
                 ));
                 continue;
             }
-            let mut override_seen = false;
             for entry in child.entries() {
-                match entry.name().map(|name| name.value()) {
-                    Some("same-as") => {} // preserve the migration diagnostic below
-                    Some("override") if !override_seen && entry.value().as_bool().is_some() => {
-                        override_seen = true;
-                        parsed.override_inherited[state_index(target_ai)] =
-                            entry.value().as_bool().expect("checked boolean");
-                    }
-                    _ => diags.push(Diagnostic::new(
+                // `same-as` and `override` are removed forms with their own diagnostics.
+                if !matches!(
+                    entry.name().map(|name| name.value()),
+                    Some("same-as" | "override")
+                ) {
+                    diags.push(Diagnostic::new(
                         DiagnosticCode::ManifestShape,
-                        format!("`provider.instructions.{target}` accepts only the optional boolean property `override`, once"),
-                    )),
+                        format!("`provider.instructions.{target}` takes no argument or property"),
+                    ));
                 }
             }
             // The removed issue #53 alias form is detected by its `same-as` property and rejected with a migration hint rather than falling through to the normal-declaration shape errors, because released config-version=1 manifests used it (issue #68).
@@ -1147,8 +1101,6 @@ fn resolve_instructions(
                     declared_in: layer,
                 })
                 .collect(),
-            override_inherited: parsed.override_inherited[state_index(ai)],
-            override_history: Vec::new(),
         })
     };
     InstructionsDecl {
@@ -4707,7 +4659,7 @@ enozunu config-version=1 {
         }
 
         /// Every kind of reference a consumer layer can make, with the one declaration it depends on.
-        const REFERENCES: [(&str, Declaration, &str); 4] = [
+        const REFERENCES: [(&str, Declaration, &str); 3] = [
             (
                 "use-skills",
                 Declaration::Skill(r#"skill "b" { local { path "skills/b" } }"#),
@@ -4719,20 +4671,13 @@ enozunu config-version=1 {
                 r#"use-agents "x""#,
             ),
             (
-                "when",
-                Declaration::Provider(
-                    r#"instructions { claude { local { path "CLAUDE.base.md" } } }"#,
-                ),
-                r#"use-skills "a" { when "editing" }"#,
-            ),
-            (
                 "override-skill",
                 Declaration::Selection(r#"use-skills "a""#),
                 r#"override-skill "a" { frontmatter "SKILL.md" { set "description" "d" } }"#,
             ),
         ];
 
-        /// Skill `a`, which `when` and `override-skill` act on, is always declared in `Base`, so a case varies only where its one declaration sits.
+        /// Skill `a`, which `override-skill` acts on, is always declared in `Base`, so a case varies only where its one declaration sits.
         const SKILL_A: &str = r#"skill "a" { local { path "skills/a" } }"#;
 
         /// The manifest texts of a chain with `declaration` in `declared_in` and `reference` in `referenced_in`.
@@ -4797,30 +4742,51 @@ enozunu config-version=1 {
     }
 
     #[test]
-    fn when_rules_may_use_an_inherited_instruction_but_never_a_descendant_one() {
-        compose_chain(&[
-            BASE_PROVIDER,
-            r#"enozunu config-version=1 { consumer { claude { use-skills "a" { when "editing" } } } }"#,
-        ])
-        .unwrap();
-
-        let result = compose_chain(&[
-            r#"
+    fn when_rules_may_use_an_instruction_from_any_layer() {
+        const RULE: &str = r#"
 enozunu config-version=1 {
   provider { skills { skill "a" { local { path "skills/a" } } } }
   consumer { claude { use-skills "a" { when "editing" } } }
 }
-"#,
-            r#"
+"#;
+        const INSTRUCTION: &str = r#"
 enozunu config-version=1 {
   provider { instructions { claude { local { path "CLAUDE.base.md" } } } }
+}
+"#;
+        compose_chain(&[INSTRUCTION, RULE]).unwrap();
+        compose_chain(&[RULE, INSTRUCTION]).unwrap();
+        compose_chain(&[RULE, INSTRUCTION, "enozunu config-version=1 {}"]).unwrap();
+    }
+
+    #[test]
+    fn when_rules_without_any_instruction_name_every_layer_that_declares_them() {
+        let result = compose_chain(&[
+            r#"
+enozunu config-version=1 {
+  provider {
+    skills {
+      skill "a" { local { path "skills/a" } }
+      skill "b" { local { path "skills/b" } }
+    }
+    instructions { codex { local { path "AGENTS.base.md" } } }
+  }
+  consumer { claude { use-skills "a" { when "editing" } } }
+}
+"#,
+            // The rule sits between plain selections, so finding it takes looking at all of them.
+            r#"
+enozunu config-version=1 {
+  provider { skills { skill "c" { local { path "skills/c" } }; skill "d" { local { path "skills/d" } } } }
+  consumer { claude { use-skills "c"; use-skills "b" { when "testing" }; use-skills "d" } }
 }
 "#,
         ]);
         assert_eq!(
             messages(result),
             [
-                "in layer 1: `consumer.claude` declares `when` usage rules, but `provider.instructions.claude` is not declared in this manifest or a manifest it extends"
+                "in layer 1: `consumer.claude` declares `when` usage rules, but no manifest in the `extends` chain declares `provider.instructions.claude`",
+                "in layer 0: `consumer.claude` declares `when` usage rules, but no manifest in the `extends` chain declares `provider.instructions.claude`",
             ]
         );
     }

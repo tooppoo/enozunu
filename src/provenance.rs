@@ -35,8 +35,6 @@ pub struct ProvenanceEntry {
     pub target_path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub overrides: Option<AppliedFrontmatter>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub instruction_override_history: Vec<InstructionOverride>,
 }
 
 /// What an entry was produced from; the artifact kind alone decides the shape.
@@ -58,13 +56,6 @@ pub struct DeclaredSource {
     /// It records where the declaration came from and never replaces `source`, which stays the source's own identity.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub declared_in: Option<ProvenanceSource>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct InstructionOverride {
-    /// The manifests whose sources were effective until this replacement, base first.
-    pub replaced: Vec<ProvenanceSource>,
-    pub replacement: ProvenanceSource,
 }
 
 #[derive(Debug, Serialize)]
@@ -173,7 +164,6 @@ mod tests {
                     target_ai: "claude".to_owned(),
                     target_path: ".claude/skills/demo".to_owned(),
                     overrides: None,
-                    instruction_override_history: Vec::new(),
                 },
                 ProvenanceEntry {
                     source_name: "local-demo".to_owned(),
@@ -185,7 +175,6 @@ mod tests {
                     target_ai: "claude".to_owned(),
                     target_path: ".claude/skills/local-demo".to_owned(),
                     overrides: None,
-                    instruction_override_history: Vec::new(),
                 },
             ],
         }

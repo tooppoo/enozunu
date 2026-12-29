@@ -575,7 +575,6 @@ mod tests {
             target_ai: TargetAi::Claude,
             target_rel_path: target_rel_path(kind),
             skill_overrides: Vec::new(),
-            instruction_override_history: Vec::new(),
         }
     }
 

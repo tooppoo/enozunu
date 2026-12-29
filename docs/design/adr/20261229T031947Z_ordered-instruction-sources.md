@@ -2,6 +2,7 @@
 
 - Status: Accepted
 - Created: 2026-12-29T03:19:47Z
+- Amended by: [Split Manifests Instead of Overriding Inherited Instructions](20261229T083439Z_split-manifests-instead-of-instruction-override.md), which removes `override=#true` and `instruction_override_history`
 
 ## Context
 

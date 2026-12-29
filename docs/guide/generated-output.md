@@ -225,8 +225,6 @@ When the root manifest uses [`extends`](manifest.md#inheriting-manifests-with-ex
 
 Each manifest is recorded in the same typed shape as a `source` object: `local` with `path` (as given) and `resolved_path`, `git` with `url`, `selector`, `path`, and `resolved_revision`, or `gist` with `id`, `revision`, and `file`. `declared_in` records where a declaration came from and never replaces `source`; a local source declared inside a Git or Gist manifest is traceable through both its `declared_in` remote manifest and its `source.resolved_path`. Instruction entries keep `kind: "instruction"` and the target node name as `source_name`. A run without `extends` records neither field.
 
-For instruction sources explicitly replaced by `override=#true`, the entry's `sources` identify the effective sources and their manifests. The additional `instruction_override_history` array lists each replacement in base-first order: `replaced` is an array of the manifests whose sources were replaced, and `replacement` is the manifest that replaced them, all in the same typed shape as `manifest_chain`. Entries without replacements omit this array. Replaced sources do not need to be fetched to record the history, and only effective selected sources contribute new lock entries.
-
 ```json
 {
   "version": 2,
@@ -244,6 +242,6 @@ For instruction sources explicitly replaced by `override=#true`, the entry's `so
 }
 ```
 
-`provenance.json` is not a lockfile, and it is never used as a resolution input. The resolution input is `enozunu.lock.json`; provenance stays the write-only record of what the last run materialized. Because the record is inspection-only output rather than a read-back contract, its shape may change without a version bump. Version `2` moved the source of an instruction entry from `source` to `sources` and made `replaced` an array; run `enozunu summon` to rewrite an older record. The rationale for this policy is recorded in [the Git exact revision selector ADR](../design/adr/20260712T155345Z_git-exact-revision-selector.md#compatibility).
+`provenance.json` is not a lockfile, and it is never used as a resolution input. The resolution input is `enozunu.lock.json`; provenance stays the write-only record of what the last run materialized. Because the record is inspection-only output rather than a read-back contract, its shape may change without a version bump. Version `2` moved the source of an instruction entry from `source` to `sources` and dropped `instruction_override_history`; run `enozunu summon` to rewrite an older record. The rationale for this policy is recorded in [the Git exact revision selector ADR](../design/adr/20260712T155345Z_git-exact-revision-selector.md#compatibility).
 
 Branch and tag selectors are mutable refs, but a locked source materializes its recorded commit until `summon --update`; a moved ref becomes visible as a lock diff rather than a silent output change. Revision-selected Git sources and pinned Gist sources materialize the same commit on every run without a lock entry. The provenance record exists to make the previous result inspectable.

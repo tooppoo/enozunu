@@ -110,25 +110,23 @@ case "a project adds its own document after the inherited ones" {
   }
 }
 
-case "a project replaces an inherited instruction source" {
-  write <"shared/enozunu.kdl"> ```
+case "a project uses its own instructions with inherited skills" {
+  write <"shared/skills.kdl"> ```
     enozunu config-version=1 {
       provider {
         skills { skill "review" { local { path "skills/review" } } }
-        instructions { claude { local { path "team.md" } } }
       }
       consumer { claude { use-skills "review" { when "reviewing" } } }
     }
     ```
   write <"shared/skills/review/SKILL.md"> "# Review\n"
-  write <"shared/team.md"> "# Team conventions\n"
   write <"project/project.md"> "# Project conventions\n"
   write <"project/enozunu.kdl"> ```
     enozunu config-version=1 {
-      extends { local { path "../shared/enozunu.kdl" } }
+      extends { local { path "../shared/skills.kdl" } }
       provider {
         instructions {
-          claude override=#true { local { path "project.md" } }
+          claude { local { path "project.md" } }
         }
       }
     }

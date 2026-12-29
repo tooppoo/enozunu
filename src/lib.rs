@@ -355,18 +355,6 @@ pub fn run_materialize(
                     operations: entry.skill_overrides.clone(),
                 }
             }),
-            instruction_override_history: entry
-                .instruction_override_history
-                .iter()
-                .map(|step| provenance::InstructionOverride {
-                    replaced: step
-                        .replaced
-                        .iter()
-                        .map(|layer| chain.layer(*layer).origin.to_provenance())
-                        .collect(),
-                    replacement: chain.layer(step.replacement).origin.to_provenance(),
-                })
-                .collect(),
         });
         results.push(MaterializedEntry {
             source_name: entry.source_name.clone(),

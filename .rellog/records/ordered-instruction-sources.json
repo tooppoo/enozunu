@@ -1,10 +1,14 @@
 {
   "schemaVersion": 1,
   "id": "ordered-instruction-sources",
-  "revision": 2,
+  "revision": 3,
   "intent": "Maintain and reuse shared, tool-specific, and project-specific instructions as separate files instead of merging them by hand",
   "outcome": "provider.instructions.<target> accepts several git, local, and gist sources and joins them in declaration order into CLAUDE.md or AGENTS.md. use-same-instruction expands another target's sources at its own position, can be combined with other sources, and can be repeated. validate and summon warn on stderr when one file includes the same source reference more than once. Provenance is now version 2: instruction entries record a sources array instead of source and declared_in. Run enozunu summon once to rewrite a committed provenance record. Output of single-source manifests is unchanged.",
   "sources": [
-    "issue:100"
-  ]
+    "issue:100",
+    "pr:103"
+  ],
+  "releases": {
+    "0.10.0": "included"
+  }
 }

@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "id": "multiple-extends",
+  "revision": 1,
+  "intent": "Let a project combine shared manifests prepared per purpose instead of copying declarations or maintaining a manifest for every combination",
+  "outcome": "One extends block may list several git, local, and gist manifests. They compose in the listed order, each after the manifests it extends, and a manifest reached more than once is composed once. Manifests listed together cannot use each other's Skills or agents, may select the same Skill or agent from a shared base, and are rejected if they declare the same name, override the same Skill key, or reach one git or gist manifest file at two revisions. A run reads at most 33 manifests including the root. The output for a single extends is unchanged.",
+  "sources": [
+    "issue:106"
+  ],
+  "relations": {
+    "remove-instruction-override": "related"
+  }
+}

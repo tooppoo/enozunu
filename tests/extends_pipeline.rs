@@ -359,12 +359,12 @@ fn a_cycle_is_rejected_and_names_the_chain() {
 }
 
 #[test]
-fn a_chain_of_32_edges_resolves_and_one_more_edge_is_rejected() {
-    // Layer `m<i>` extends `m<i+1>`; the deepest layer declares the consumer.
-    let build = |ws: &Workspace, edges: usize| {
-        for i in 0..edges {
+fn thirty_three_manifests_resolve_and_one_more_is_rejected() {
+    // Both shapes read `count` manifests: the root, and `m1` to `m<count - 1>`.
+    let chain = |ws: &Workspace, count: usize| {
+        for i in 1..count - 1 {
             ws.write(
-                &format!("chain/m{i}.kdl"),
+                &format!("project/m{i}.kdl"),
                 &format!(
                     r#"enozunu config-version=1 {{ extends {{ local {{ path "m{}.kdl" }} }} }}"#,
                     i + 1
@@ -372,28 +372,50 @@ fn a_chain_of_32_edges_resolves_and_one_more_edge_is_rejected() {
             );
         }
         ws.write(
-            &format!("chain/m{edges}.kdl"),
-            "enozunu config-version=1 { consumer { claude {} } }",
+            &format!("project/m{}.kdl", count - 1),
+            "enozunu config-version=1 {}",
         );
         ws.write(
             "project/enozunu.kdl",
-            r#"enozunu config-version=1 { extends { local { path "../chain/m1.kdl" } } }"#,
+            r#"enozunu config-version=1 { extends { local { path "m1.kdl" } }; consumer { claude {} } }"#,
         );
     };
+    let side_by_side = |ws: &Workspace, count: usize| {
+        let mut blocks = String::new();
+        for i in 1..count {
+            ws.write(&format!("project/m{i}.kdl"), "enozunu config-version=1 {}");
+            blocks.push_str(&format!("local {{ path \"m{i}.kdl\" }}\n"));
+        }
+        // Reaching a manifest again reads no further one.
+        blocks.push_str("local { path \"./m1.kdl\" }\n");
+        ws.write(
+            "project/enozunu.kdl",
+            &format!(
+                "enozunu config-version=1 {{\nextends {{\n{blocks}}}\nconsumer {{ claude {{}} }}\n}}"
+            ),
+        );
+    };
+    let shapes: [&dyn Fn(&Workspace, usize); 2] = [&chain, &side_by_side];
+    for build in shapes {
+        let ws = Workspace::new();
+        build(&ws, 33);
+        ws.validate().unwrap();
 
-    // root -> m1 -> ... -> m32 is exactly 32 edges.
-    let ws = Workspace::new();
-    build(&ws, 32);
-    ws.validate().unwrap();
+        let ws = Workspace::new();
+        build(&ws, 34);
+        let diag = only(ws.validate().unwrap_err());
+        assert_eq!(diag.code, DiagnosticCode::ManifestShape);
+        assert!(
+            diag.message
+                .contains("more than the maximum of 33 manifests"),
+            "{}",
+            diag.message
+        );
 
-    let ws = Workspace::new();
-    build(&ws, 33);
-    let diag = only(ws.validate().unwrap_err());
-    assert!(
-        diag.message.contains("exceeds the maximum of 32 edges"),
-        "{}",
-        diag.message
-    );
+        // The manifest past the limit is never read, so its content cannot change the error.
+        fs::write(ws.dir.join("project/m33.kdl"), b"\xff").unwrap();
+        assert_eq!(only(ws.validate().unwrap_err()), diag);
+    }
 }
 
 #[test]
@@ -1583,4 +1605,442 @@ fn an_instruction_in_a_repeated_provider_block_is_rejected_instead_of_ignored() 
             .message
             .contains("multiple provider blocks with instruction declarations")
     );
+}
+
+// ─── several manifests in one `extends` ─────────────────────────────────────
+
+/// Serves pinned Gist revisions from directories, and every other URL through the command-line resolver.
+struct GistsAndGit {
+    gists: Vec<(&'static str, PathBuf)>,
+    git: enozunu::git::CommandGitResolver,
+}
+
+impl GitResolver for GistsAndGit {
+    fn resolve(&self, request: &GitResolutionRequest) -> Result<ResolvedSource, GitError> {
+        if !request.url.starts_with("https://gist.github.com/") {
+            return self.git.resolve(request);
+        }
+        let enozunu::git::GitSelector::Revision(revision) = &request.selector else {
+            panic!("a Gist is always pinned");
+        };
+        let (_, content_root) = self
+            .gists
+            .iter()
+            .find(|(served, _)| *served == revision.as_str())
+            .expect("the revision is served");
+        Ok(ResolvedSource {
+            commit: revision.as_str().to_owned(),
+            content_root: content_root.clone(),
+        })
+    }
+}
+
+impl Workspace {
+    /// Writes a manifest that contributes the document `# <name>` to CLAUDE.md, with `body` as its other content.
+    fn document_manifest(&self, dir: &str, name: &str, body: &str) {
+        self.write(&format!("{dir}/{name}.md"), &format!("# {name}\n"));
+        self.write(
+            &format!("{dir}/{name}.kdl"),
+            &format!(
+                "enozunu config-version=1 {{\n{body}\nprovider {{ instructions {{ claude {{ local {{ path \"{name}.md\" }} }} }} }}\n}}"
+            ),
+        );
+    }
+
+    /// Writes the project manifest: it extends `blocks` and generates CLAUDE.md.
+    fn extend(&self, blocks: &str) {
+        self.write(
+            "project/enozunu.kdl",
+            &format!(
+                "enozunu config-version=1 {{\nextends {{\n{blocks}\n}}\nconsumer {{ claude {{}} }}\n}}"
+            ),
+        );
+    }
+
+    /// The documents of the generated CLAUDE.md, in order.
+    fn documents(&self) -> Vec<String> {
+        self.read("project/CLAUDE.md")
+            .lines()
+            .filter_map(|line| line.strip_prefix("# ").map(str::to_owned))
+            .collect()
+    }
+
+    /// `manifest_chain` as the file name of each manifest.
+    fn recorded_chain(&self) -> Vec<String> {
+        let provenance: serde_json::Value =
+            serde_json::from_str(&self.read("project/.enozunu/provenance.json")).unwrap();
+        provenance["manifest_chain"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|manifest| {
+                let path = manifest["file"].as_str().or(manifest["path"].as_str());
+                path.unwrap().rsplit('/').next().unwrap().to_owned()
+            })
+            .collect()
+    }
+
+    /// Turns `dir` into a Git repository on branch `main` and returns its URL.
+    fn repository(&self, dir: &str) -> String {
+        let repo = self.dir.join(dir);
+        git(&repo, &["init", "--quiet", "--initial-branch", "main"]);
+        self.commit(dir, "initial");
+        format!("file://{}", repo.display())
+    }
+}
+
+#[test]
+fn git_gist_and_local_manifests_compose_in_declaration_order_with_a_shared_base_once() {
+    let ws = Workspace::new();
+    ws.document_manifest("config", "base", "");
+    ws.document_manifest("config", "lang", r#"extends { local { path "base.kdl" } }"#);
+    ws.document_manifest("config", "rust", r#"extends { local { path "lang.kdl" } }"#);
+    let url = ws.repository("config");
+    ws.document_manifest("gist", "notes", "");
+    ws.document_manifest(
+        "gist",
+        "pinned",
+        r#"extends { local { path "notes.kdl" } }"#,
+    );
+    ws.document_manifest("shared", "team", "");
+    // `base` is reached three ways: through `rust` inside one checkout, directly by branch, and directly by tag.
+    git(&ws.dir.join("config"), &["tag", "v1"]);
+    let git_block = |selector: &str, path: &str| {
+        format!("git {{ url \"{url}\"; {selector}; path \"{path}\" }}")
+    };
+    // `notes` is reached through `pinned` inside one Gist, and directly.
+    let gist_block = |file: &str| {
+        format!("gist {{ id \"{GIST_ID}\"; revision \"{GIST_REVISION}\"; file \"{file}\" }}")
+    };
+    ws.extend(&format!(
+        "{}\n{}\n{}\n{}\n{}\nlocal {{ path \"../shared/team.kdl\" }}",
+        gist_block("pinned.kdl"),
+        gist_block("notes.kdl"),
+        git_block("branch \"main\"", "rust.kdl"),
+        git_block("branch \"main\"", "base.kdl"),
+        git_block("tag \"v1\"", "base.kdl"),
+    ));
+    let resolver = GistsAndGit {
+        gists: vec![(GIST_REVISION, ws.dir.join("gist"))],
+        git: enozunu::git::CommandGitResolver::new(ws.dir.join("cache")),
+    };
+
+    ws.summon_with(&resolver, LockMode::Locked).unwrap();
+
+    assert_eq!(
+        ws.documents(),
+        ["notes", "pinned", "base", "lang", "rust", "team"]
+    );
+    assert_eq!(
+        ws.recorded_chain(),
+        [
+            "notes.kdl",
+            "pinned.kdl",
+            "base.kdl",
+            "lang.kdl",
+            "rust.kdl",
+            "team.kdl",
+            "enozunu.kdl"
+        ]
+    );
+}
+
+#[test]
+fn a_cycle_through_a_later_reference_is_rejected_and_a_shared_base_is_not_one() {
+    let ws = Workspace::new();
+    ws.document_manifest("shared", "base", "");
+    for name in ["left", "right"] {
+        ws.document_manifest("shared", name, r#"extends { local { path "base.kdl" } }"#);
+    }
+    ws.extend("local { path \"../shared/left.kdl\" }\nlocal { path \"../shared/right.kdl\" }");
+    ws.summon().unwrap();
+    assert_eq!(ws.documents(), ["base", "left", "right"]);
+
+    ws.document_manifest(
+        "shared",
+        "right",
+        r#"extends { local { path "base.kdl" }; local { path "right.kdl" } }"#,
+    );
+    let diag = only(ws.summon().unwrap_err());
+    assert_eq!(diag.code, DiagnosticCode::ManifestShape);
+    let right = ws.dir.join("shared/right.kdl").display().to_string();
+    assert!(
+        diag.message.contains("the `extends` chain forms a cycle")
+            && diag.message.ends_with(&format!("`{right}` -> `{right}`"))
+            && !diag.message.contains("left.kdl"),
+        "{}",
+        diag.message
+    );
+}
+
+#[test]
+fn one_git_manifest_at_two_revisions_is_rejected_unless_one_inherits_the_other() {
+    let ws = Workspace::new();
+    ws.document_manifest("config", "base", "");
+    ws.document_manifest("config", "rust", r#"extends { local { path "base.kdl" } }"#);
+    let url = ws.repository("config");
+    let repo = ws.dir.join("config");
+    git(&repo, &["tag", "v1"]);
+    let block =
+        |tag: &str, path: &str| format!("git {{ url \"{url}\"; tag \"{tag}\"; path \"{path}\" }}");
+    ws.document_manifest(
+        "config",
+        "base",
+        &format!("extends {{ {} }}", block("v1", "base.kdl")),
+    );
+    ws.commit("config", "base extends its first version");
+    git(&repo, &["tag", "v2"]);
+
+    // `rust` at v1 reaches `base` at v1 through a `local` path.
+    ws.extend(&format!(
+        "{}\n{}",
+        block("v1", "rust.kdl"),
+        block("v2", "base.kdl")
+    ));
+    // Here v2 of `base` itself inherits v1, so the two versions are related.
+    ws.summon_with(&ws.counting(), LockMode::Locked).unwrap();
+    assert_eq!(ws.documents(), ["base", "rust", "base"]);
+
+    ws.document_manifest("config", "base", "");
+    ws.write("config/base.md", "# base 3\n");
+    ws.commit("config", "base stands alone again");
+    git(&repo, &["tag", "v3"]);
+    ws.extend(&format!(
+        "{}\n{}",
+        block("v1", "rust.kdl"),
+        block("v3", "base.kdl")
+    ));
+    let before = ws.read("project/CLAUDE.md");
+    let diag = only(
+        ws.summon_with(&ws.counting(), LockMode::Locked)
+            .unwrap_err(),
+    );
+    assert_eq!(diag.code, DiagnosticCode::ManifestShape);
+    let revision = |tag: &str| git(&repo, &["rev-parse", tag]);
+    for expected in [
+        "`rust.kdl` in git".to_owned(),
+        "`base.kdl` in git".to_owned(),
+        format!("at revision `{}`", revision("v1")),
+        format!("at revision `{}`", revision("v3")),
+    ] {
+        assert!(diag.message.contains(&expected), "{}", diag.message);
+    }
+    assert_eq!(ws.read("project/CLAUDE.md"), before);
+}
+
+#[test]
+#[cfg(unix)]
+fn one_declared_git_path_at_two_revisions_is_one_manifest_even_through_a_moved_symlink() {
+    let ws = Workspace::new();
+    let repo = ws.dir.join("config");
+    ws.document_manifest("config/old", "base", "");
+    std::os::unix::fs::symlink("old", repo.join("current")).unwrap();
+    let url = ws.repository("config");
+    git(&repo, &["tag", "v1"]);
+    ws.document_manifest("config/new", "base", "");
+    fs::remove_file(repo.join("current")).unwrap();
+    std::os::unix::fs::symlink("new", repo.join("current")).unwrap();
+    ws.commit("config", "move current");
+    git(&repo, &["tag", "v2"]);
+
+    ws.extend(
+        &["v1", "v2"]
+            .map(|tag| format!("git {{ url \"{url}\"; tag \"{tag}\"; path \"current/base.kdl\" }}"))
+            .join("\n"),
+    );
+    let diag = only(
+        ws.summon_with(&ws.counting(), LockMode::Locked)
+            .unwrap_err(),
+    );
+    assert!(
+        diag.message.contains("one manifest at two revisions"),
+        "{}",
+        diag.message
+    );
+}
+
+#[test]
+fn one_gist_manifest_at_two_revisions_is_rejected() {
+    const OTHER_REVISION: &str = "0123456789abcdef0123456789abcdef01234567";
+    let ws = Workspace::new();
+    ws.document_manifest("gist-1", "a", "");
+    ws.document_manifest("gist-1", "b", "");
+    ws.document_manifest("gist-2", "a", "");
+    ws.document_manifest("gist-2", "b", "");
+    let resolver = GistsAndGit {
+        gists: vec![
+            (GIST_REVISION, ws.dir.join("gist-1")),
+            (OTHER_REVISION, ws.dir.join("gist-2")),
+        ],
+        git: enozunu::git::CommandGitResolver::new(ws.dir.join("cache")),
+    };
+    let block = |revision: &str, file: &str| {
+        format!("gist {{ id \"{GIST_ID}\"; revision \"{revision}\"; file \"{file}\" }}")
+    };
+
+    // Different files of one Gist are different manifests, whatever their revisions.
+    ws.extend(&format!(
+        "{}\n{}",
+        block(GIST_REVISION, "a.kdl"),
+        block(OTHER_REVISION, "b.kdl")
+    ));
+    ws.summon_with(&resolver, LockMode::Locked).unwrap();
+
+    // So are equally named files of different Gists.
+    ws.extend(&format!(
+        "{}\n{}",
+        block(GIST_REVISION, "a.kdl"),
+        block(OTHER_REVISION, "a.kdl").replace(GIST_ID, "aa5a315d61ae9438b18d")
+    ));
+    ws.summon_with(&resolver, LockMode::Locked).unwrap();
+
+    ws.extend(&format!(
+        "{}\n{}",
+        block(GIST_REVISION, "a.kdl"),
+        block(OTHER_REVISION, "a.kdl")
+    ));
+    let diag = only(ws.summon_with(&resolver, LockMode::Locked).unwrap_err());
+    assert_eq!(diag.code, DiagnosticCode::ManifestShape);
+    assert!(
+        diag.message.contains("one manifest at two revisions")
+            && diag.message.contains(GIST_REVISION)
+            && diag.message.contains(OTHER_REVISION),
+        "{}",
+        diag.message
+    );
+}
+
+#[test]
+fn several_git_manifests_lock_together_follow_update_and_stop_frozen_at_the_first_unlocked_one() {
+    let ws = Workspace::new();
+    ws.document_manifest("one", "first", "");
+    ws.document_manifest("two", "second", "");
+    let urls = [ws.repository("one"), ws.repository("two")];
+    let block = |i: usize, path: &str| {
+        format!(
+            "git {{ url \"{}\"; branch \"main\"; path \"{path}\" }}",
+            urls[i]
+        )
+    };
+    let (first, second) = (block(0, "first.kdl"), block(1, "second.kdl"));
+    let resolver = ws.counting();
+
+    ws.extend(&first);
+    ws.summon_with(&resolver, LockMode::Locked).unwrap();
+
+    // With nothing locked, a frozen run stops at the first manifest listed.
+    let locked = ws.read("project/enozunu.lock.json");
+    ws.extend(&format!("{first}\n{second}"));
+    ws.write(
+        "project/enozunu.lock.json",
+        "{\n  \"version\": 1,\n  \"entries\": []\n}\n",
+    );
+    let diag = only(ws.summon_with(&resolver, LockMode::Frozen).unwrap_err());
+    assert_eq!(diag.code, DiagnosticCode::LockOutOfDate);
+    assert!(
+        diag.message.contains(&urls[0]) && !diag.message.contains(&urls[1]),
+        "{}",
+        diag.message
+    );
+    ws.write("project/enozunu.lock.json", &locked);
+
+    // With the first one locked, it names the second and changes nothing.
+    let generated = [
+        "project/CLAUDE.md",
+        "project/enozunu.lock.json",
+        "project/.enozunu/provenance.json",
+    ];
+    let before = generated.map(|file| ws.read(file));
+    let diag = only(ws.summon_with(&resolver, LockMode::Frozen).unwrap_err());
+    assert_eq!(diag.code, DiagnosticCode::LockOutOfDate);
+    assert!(
+        diag.message.contains(&urls[1]) && !diag.message.contains(&urls[0]),
+        "{}",
+        diag.message
+    );
+    assert_eq!(generated.map(|file| ws.read(file)), before);
+
+    ws.summon_with(&resolver, LockMode::Locked).unwrap();
+    assert_eq!(ws.lock()["entries"].as_array().unwrap().len(), 2);
+    ws.summon_with(&resolver, LockMode::Frozen).unwrap();
+
+    // A locked run ignores new commits in either repository, and `--update` takes both.
+    ws.write("one/first.md", "# first 2\n");
+    ws.write("two/second.md", "# second 2\n");
+    ws.commit("one", "update");
+    ws.commit("two", "update");
+    ws.summon_with(&ws.counting(), LockMode::Locked).unwrap();
+    assert_eq!(ws.documents(), ["first", "second"]);
+    ws.summon_with(&ws.counting(), LockMode::Update).unwrap();
+    assert_eq!(ws.documents(), ["first 2", "second 2"]);
+}
+
+#[test]
+fn a_skill_two_unrelated_manifests_select_is_placed_once_with_both_rules() {
+    let ws = Workspace::new();
+    ws.skill("shared/skills/review");
+    ws.write("shared/CLAUDE.base.md", "# Base\n");
+    ws.write(
+        "shared/base.kdl",
+        r#"
+enozunu config-version=1 {
+  provider {
+    skills { skill "review" { local { path "skills/review" } } }
+    instructions { claude { local { path "CLAUDE.base.md" } } }
+  }
+}
+"#,
+    );
+    for name in ["rust", "docs"] {
+        ws.write(
+            &format!("shared/{name}.kdl"),
+            &format!(
+                r#"
+enozunu config-version=1 {{
+  extends {{ local {{ path "base.kdl" }} }}
+  consumer {{ claude {{ use-skills "review" {{ when "reviewing {name}" }} }} }}
+}}
+"#
+            ),
+        );
+    }
+    ws.extend("local { path \"../shared/rust.kdl\" }\nlocal { path \"../shared/docs.kdl\" }");
+
+    let outcome = ws.summon().unwrap();
+
+    let skills = outcome
+        .entries
+        .iter()
+        .filter(|entry| entry.source_name == "review");
+    assert_eq!(skills.count(), 1);
+    assert!(ws.read("project/CLAUDE.md").ends_with(
+        "- When reviewing rust, always use the `review` skill.\n- When reviewing docs, always use the `review` skill.\n"
+    ));
+}
+
+#[test]
+fn a_manifest_uses_what_a_base_of_its_base_declares_however_that_base_was_reached() {
+    let ws = Workspace::new();
+    ws.skill("shared/skills/review");
+    ws.write(
+        "shared/base.kdl",
+        r#"enozunu config-version=1 { provider { skills { skill "review" { local { path "skills/review" } } } } }"#,
+    );
+    ws.write(
+        "shared/middle.kdl",
+        r#"enozunu config-version=1 { extends { local { path "base.kdl" } } }"#,
+    );
+    ws.write(
+        "shared/selects.kdl",
+        r#"enozunu config-version=1 { extends { local { path "middle.kdl" } }; consumer { claude { use-skills "review" } } }"#,
+    );
+    let selects = r#"local { path "../shared/selects.kdl" }"#;
+    // In the second list, `middle` is already composed when `selects` extends it.
+    for blocks in [
+        selects.to_owned(),
+        format!("local {{ path \"../shared/middle.kdl\" }}\n{selects}"),
+    ] {
+        ws.extend(&blocks);
+        ws.validate().unwrap();
+    }
 }

@@ -371,7 +371,7 @@ pub fn run_materialize(
             version: PROVENANCE_VERSION,
             manifest_chain: chain.uses_extends().then(|| {
                 chain
-                    .deepest_first()
+                    .in_composition_order()
                     .map(|layer| layer.origin.to_provenance())
                     .collect()
             }),
@@ -419,7 +419,7 @@ fn manifest_overlap_diagnostics(
         }
     };
     let mut diags = Vec::new();
-    for layer in chain.deepest_first() {
+    for layer in chain.in_composition_order() {
         let extends::ManifestOrigin::Local { resolved_path, .. } = &layer.origin else {
             continue;
         };

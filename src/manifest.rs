@@ -3,7 +3,7 @@
 //! This module owns syntax-level and schema-level validation of the human-authored manifest.
 //! It does not resolve Git sources or inspect the filesystem; those checks belong to the resolution and materialization layers.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use kdl::{KdlDocument, KdlNode};
 
@@ -91,39 +91,44 @@ pub struct Provider {
     pub instructions: InstructionsDecl,
 }
 
-/// Which manifest of an `extends` chain declared a value, counted in `extends` edges from the root manifest.
+/// Which manifest of a run declared a value, numbered in the order the manifests are read.
 ///
-/// The root manifest — the one a command was invoked on — is `LayerId::ROOT`, the manifest it extends is one edge further, and so on. Counting from the root lets a layer be numbered when it is parsed, before the rest of the chain has been discovered.
-/// A manifest without `extends` is a chain of one layer, so every declaration in it is `LayerId::ROOT`.
+/// The root manifest — the one a command was invoked on — is `LayerId::ROOT`. The number identifies a manifest and says nothing about composition order or inheritance, because a layer is numbered when it is parsed, before the manifests it extends are known.
+/// A manifest without `extends` is read alone, so every declaration in it is `LayerId::ROOT`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct LayerId(usize);
 
 impl LayerId {
     pub const ROOT: LayerId = LayerId(0);
 
-    /// The layer one `extends` edge further from the root.
-    pub fn parent(self) -> LayerId {
-        LayerId(self.0 + 1)
+    pub fn new(index: usize) -> LayerId {
+        LayerId(index)
     }
 
-    /// The number of `extends` edges between this layer and the root manifest.
-    pub fn depth(self) -> usize {
+    pub fn index(self) -> usize {
         self.0
     }
 }
 
-/// One manifest of an `extends` chain, parsed and checked on its own before composition.
+/// One manifest of a run that uses `extends`, parsed and checked on its own before composition.
 ///
 /// A layer may be a fragment: `provider` and `consumer` are both optional here, because only the composed effective manifest has to be complete. Layer-local rules — KDL syntax, `config-version`, block shape, duplicates inside one manifest, and `use-same-*` references, which resolve within the declaring manifest — are already enforced; cross-layer rules are enforced by `compose`.
 /// Where the layer was read from is tracked by the resolution layer, which owns filesystem and network access; this type carries only the `LayerId` its declarations are stamped with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManifestLayer {
     pub id: LayerId,
-    /// The manifest this layer directly extends, if any; a manifest extends at most one.
-    pub extends: Option<ManifestReference>,
+    /// The manifests this layer directly extends, in declaration order.
+    pub extends: Vec<ManifestReference>,
     pub provider: Provider,
     /// `None` when the layer declares no `consumer` block; the effective manifest still needs one from some layer.
     pub consumer: Option<Consumer>,
+}
+
+/// A layer together with every manifest it inherits from, directly or through another manifest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedLayer {
+    pub layer: ManifestLayer,
+    pub bases: BTreeSet<LayerId>,
 }
 
 /// Per-target base document sources for generated root instruction files.
@@ -383,7 +388,10 @@ pub fn parse_root(text: &str) -> Result<RootManifest, Vec<Diagnostic>> {
         };
     }
     let manifest = compose_collecting(
-        vec![layer],
+        vec![ResolvedLayer {
+            layer,
+            bases: BTreeSet::new(),
+        }],
         &|_| unreachable!("a single-layer composition names no layer"),
         &mut diags,
     );
@@ -532,13 +540,13 @@ fn reject_override<'a>(node: &'a KdlNode, path: &mut Vec<&'a str>, diags: &mut V
     path.pop();
 }
 
-/// Parses the root-level `extends` declaration: at most one per manifest, with no argument or property and exactly one `git` / `local` / `gist` block.
+/// Parses the root-level `extends` declaration: at most one per manifest, with no argument or property and one or more distinct `git` / `local` / `gist` blocks.
 ///
-/// The block is parsed by the shared source reference parser as a file-shaped reference, so `extends` accepts exactly the provider source contracts — `url` + one selector + `path`, `path`, or `id` + `revision` + `file` — and nothing manifest-specific.
+/// Each block is parsed by the shared source reference parser as a file-shaped reference, so `extends` accepts exactly the provider source contracts — `url` + one selector + `path`, `path`, or `id` + `revision` + `file` — and nothing manifest-specific.
 fn parse_extends(
     children: Option<&KdlDocument>,
     diags: &mut Vec<Diagnostic>,
-) -> Option<ManifestReference> {
+) -> Vec<ManifestReference> {
     let nodes: Vec<_> = children
         .map(|c| {
             c.nodes()
@@ -548,40 +556,68 @@ fn parse_extends(
         })
         .unwrap_or_default();
     let node = match nodes.as_slice() {
-        [] => return None,
+        [] => return Vec::new(),
         [node] => node,
         _ => {
             diags.push(Diagnostic::new(
                 DiagnosticCode::ManifestShape,
                 format!(
-                    "`extends` is declared {} times; a manifest extends at most one manifest",
+                    "`extends` is declared {} times; list every manifest to extend inside one `extends` block",
                     nodes.len()
                 ),
             ));
-            return None;
+            return Vec::new();
         }
     };
     if !node.entries().is_empty() {
         diags.push(Diagnostic::new(
             DiagnosticCode::ManifestShape,
-            "`extends` takes no argument or property; declare exactly one `git`, `local`, or `gist` block inside it",
+            "`extends` takes no argument or property; declare `git`, `local`, or `gist` blocks inside it",
         ));
-        return None;
+        return Vec::new();
     }
-    parse_source_reference(node, ReferenceShape::File, "`extends`", diags).map(|reference| {
-        ManifestReference::new(reference)
-            .expect("a file-shaped reference never selects a Gist root")
-    })
+    let blocks = node.children().map(|c| c.nodes()).unwrap_or_default();
+    if blocks.is_empty() {
+        diags.push(Diagnostic::new(
+            DiagnosticCode::ManifestShape,
+            "`extends` must contain at least one source reference block (`git`, `local`, or `gist`)",
+        ));
+    }
+    let mut references: Vec<ManifestReference> = Vec::new();
+    for (index, block) in blocks.iter().enumerate() {
+        let label = if blocks.len() > 1 {
+            format!("`extends` (node #{})", index + 1)
+        } else {
+            "`extends`".to_owned()
+        };
+        let Some(reference) = parse_source_block(block, ReferenceShape::File, &label, diags) else {
+            continue;
+        };
+        let reference = ManifestReference::new(reference)
+            .expect("a file-shaped reference never selects a Gist root");
+        if references.contains(&reference) {
+            diags.push(Diagnostic::new(
+                DiagnosticCode::ManifestShape,
+                format!(
+                    "{label} repeats {}; list each manifest once",
+                    reference.source().describe()
+                ),
+            ));
+        } else {
+            references.push(reference);
+        }
+    }
+    references
 }
 
-/// Composes manifest layers, ordered from the deepest base to the root, into the effective manifest.
+/// Composes manifest layers into the effective manifest. Every layer comes after all of its bases, and the root manifest comes last.
 ///
 /// Composition is additive.
-/// Skill and agent references are validated per layer against what that layer and its bases declare, never against the final composition, so a base can never depend on a provider a manifest that extends it declares.
+/// Skill and agent references are validated per layer against what that layer and its bases declare, never against the final composition, so a manifest can never depend on one that extends it or on one merely listed beside it.
 /// A `when` rule names no provider; it only needs some instruction source to be generated with, so that is checked on the final composition.
-/// `describe` names a layer in diagnostics; it is only consulted for a chain of more than one layer.
+/// `describe` names a layer in diagnostics; it is only consulted for more than one layer.
 pub fn compose(
-    layers: Vec<ManifestLayer>,
+    layers: Vec<ResolvedLayer>,
     describe: &dyn Fn(LayerId) -> String,
 ) -> Result<Manifest, Vec<Diagnostic>> {
     let mut diags = Vec::new();
@@ -594,7 +630,7 @@ pub fn compose(
 }
 
 fn compose_collecting(
-    layers: Vec<ManifestLayer>,
+    layers: Vec<ResolvedLayer>,
     describe: &dyn Fn(LayerId) -> String,
     diags: &mut Vec<Diagnostic>,
 ) -> Manifest {
@@ -606,13 +642,15 @@ fn compose_collecting(
         codex: None,
     };
     let mut consumer_declared = false;
-    // The layer that first selected each (target, kind, name), so a repeated selection names the manifest it repeats.
-    let mut selected_in: Vec<(TargetAi, &str, String, LayerId)> = Vec::new();
+    let mut claims = Claims::default();
     // Each target a layer declares `when` rules for, with the layer's diagnostic prefix.
     let mut when_rules: Vec<(TargetAi, String)> = Vec::new();
 
-    for layer in layers {
+    for ResolvedLayer { layer, bases } in layers {
         let scope = LayerScope {
+            id: layer.id,
+            bases,
+            describe,
             prefix: if chain {
                 format!("in {}: ", describe(layer.id))
             } else {
@@ -620,7 +658,7 @@ fn compose_collecting(
             },
             chain,
         };
-        merge_provider(&mut provider, layer.provider, describe, diags);
+        merge_provider(&mut provider, layer.provider, &scope, diags);
         let Some(layer_consumer) = layer.consumer else {
             continue;
         };
@@ -632,39 +670,12 @@ fn compose_collecting(
             let Some(target) = target else {
                 continue;
             };
-            let slot = consumer.slot(ai);
-            let selector = |kind: &str, name: &str| {
-                selected_in
-                    .iter()
-                    .find(|(a, k, n, _)| *a == ai && *k == kind && n == name)
-                    .map(|(.., id)| describe(*id))
-            };
-            validate_target_layer(
-                &provider,
-                ai,
-                &target,
-                slot.as_ref(),
-                &selector,
-                &scope,
-                diags,
-            );
+            validate_target_layer(&provider, ai, &target, &claims, &scope, diags);
             if target.use_skills.iter().any(|u| !u.whens.is_empty()) {
                 when_rules.push((ai, scope.prefix.clone()));
             }
-            let selections = target
-                .use_skills
-                .iter()
-                .map(|u| ("skill", &u.name))
-                .chain(target.use_agents.iter().map(|a| ("agent", a)));
-            for (kind, name) in selections {
-                if !selected_in
-                    .iter()
-                    .any(|(a, k, n, _)| *a == ai && *k == kind && n == name)
-                {
-                    selected_in.push((ai, kind, name.clone(), layer.id));
-                }
-            }
-            merge_target(slot, target);
+            claims.record(ai, &target, layer.id);
+            merge_target(consumer.slot(ai), target);
         }
     }
 
@@ -699,20 +710,82 @@ fn compose_collecting(
     Manifest { provider, consumer }
 }
 
-/// How diagnostics for one layer's consumer are worded.
-struct LayerScope {
-    /// Names the layer in a chain; empty for a standalone manifest.
+/// The layer being composed: what it may refer to, and how its diagnostics are worded.
+struct LayerScope<'a> {
+    id: LayerId,
+    bases: BTreeSet<LayerId>,
+    describe: &'a dyn Fn(LayerId) -> String,
+    /// Names the layer when several are composed; empty for a standalone manifest.
     prefix: String,
     chain: bool,
 }
 
-/// Adds one layer's provider declarations to the composition of its bases.
+impl LayerScope<'_> {
+    /// Whether a reference in this layer may resolve to a declaration in `declaring`.
+    fn sees(&self, declaring: LayerId) -> bool {
+        declaring == self.id || self.bases.contains(&declaring)
+    }
+}
+
+/// What the layers composed so far claim per target, with the layer that claims it.
 ///
-/// A Skill or agent name identifies one source, so declaring it again is an error. An instruction target identifies an ordered list, so declaring it again appends to the inherited list.
+/// The composed `TargetConsumer` does not keep this: once merged, a selection no longer says whether the layer being checked inherits it or only sits beside its manifest.
+#[derive(Default)]
+struct Claims {
+    /// (target, `skill` or `agent`, name, layer)
+    selections: Vec<(TargetAi, &'static str, String, LayerId)>,
+    /// (target, Skill name, frontmatter key, layer)
+    overrides: Vec<(TargetAi, String, String, LayerId)>,
+}
+
+impl Claims {
+    fn record(&mut self, ai: TargetAi, target: &TargetConsumer, id: LayerId) {
+        let skills = target.use_skills.iter().map(|u| ("skill", &u.name));
+        let agents = target.use_agents.iter().map(|a| ("agent", a));
+        self.selections.extend(
+            skills
+                .chain(agents)
+                .map(|(kind, name)| (ai, kind, name.clone(), id)),
+        );
+        for (name, operations) in &target.skill_overrides {
+            self.overrides.extend(
+                operations
+                    .iter()
+                    .map(|operation| (ai, name.clone(), operation.key.clone(), id)),
+            );
+        }
+    }
+
+    /// The first base of `scope`'s layer that selects `name` for `ai`.
+    fn selected_by_base(
+        &self,
+        scope: &LayerScope,
+        ai: TargetAi,
+        kind: &str,
+        name: &str,
+    ) -> Option<LayerId> {
+        self.selections
+            .iter()
+            .find(|(a, k, n, by)| *a == ai && *k == kind && n == name && scope.bases.contains(by))
+            .map(|(.., by)| *by)
+    }
+
+    /// The first layer, inherited or not, that overrides `key` of the Skill `name` for `ai`.
+    fn overridden_by(&self, ai: TargetAi, name: &str, key: &str) -> Option<LayerId> {
+        self.overrides
+            .iter()
+            .find(|(a, n, k, _)| *a == ai && n == name && k == key)
+            .map(|(.., by)| *by)
+    }
+}
+
+/// Adds one layer's provider declarations to the composition of the layers before it.
+///
+/// A Skill or agent name identifies one source, so declaring it again is an error. An instruction target identifies an ordered list, so declaring it again appends to the list so far.
 fn merge_provider(
     provider: &mut Provider,
     layer: Provider,
-    describe: &dyn Fn(LayerId) -> String,
+    scope: &LayerScope,
     diags: &mut Vec<Diagnostic>,
 ) {
     for (kind, pool, decls) in [
@@ -724,12 +797,12 @@ fn merge_provider(
             if let Some(existing) = pool.iter().find(|d| d.name == decl.name) {
                 diags.push(redeclared(
                     &format!("{kind} source `{}`", decl.name),
-                    describe(existing.declared_in),
-                    describe(decl.declared_in),
+                    existing.declared_in,
+                    scope,
                 ));
-            } else {
-                pool.push(decl);
             }
+            // Kept even when rejected, so this layer's own references to it are not reported as undeclared too.
+            pool.push(decl);
         }
     }
     let mut layer_instructions = layer.instructions;
@@ -738,30 +811,36 @@ fn merge_provider(
             continue;
         };
         match provider.instructions.slot(ai) {
-            Some(inherited) => inherited.sources.extend(declared.sources),
+            Some(earlier) => earlier.sources.extend(declared.sources),
             slot => *slot = Some(declared),
         }
     }
 }
 
-fn redeclared(what: &str, base: String, derived: String) -> Diagnostic {
+fn redeclared(what: &str, earlier: LayerId, scope: &LayerScope) -> Diagnostic {
+    let reason = if scope.bases.contains(&earlier) {
+        "`extends` composes additively, so an inherited declaration cannot be redeclared or overridden"
+    } else {
+        "neither extends the other, so declare it once in a manifest that both extend"
+    };
     Diagnostic::new(
         DiagnosticCode::DuplicateSourceName,
         format!(
-            "{what} is declared in both {base} and {derived}; `extends` composes additively, so an inherited declaration cannot be redeclared or overridden"
+            "{what} is declared in both {} and {}; {reason}",
+            (scope.describe)(earlier),
+            (scope.describe)(scope.id)
         ),
     )
 }
 
-/// Validates one layer's selections for one target against the providers declared up to and including that layer.
+/// Validates one layer's selections for one target against what the layer and its bases declare.
 ///
-/// `inherited` is the target's composition of all earlier layers. For a standalone manifest it is `None`, and the checks reduce to the single-manifest reference rules.
+/// `claims` holds the layers composed before this one. For a standalone manifest it is empty, and the checks reduce to the single-manifest reference rules.
 fn validate_target_layer(
     provider: &Provider,
     ai: TargetAi,
     layer: &TargetConsumer,
-    inherited: Option<&TargetConsumer>,
-    selected_by: &dyn Fn(&str, &str) -> Option<String>,
+    claims: &Claims,
     scope: &LayerScope,
     diags: &mut Vec<Diagnostic>,
 ) {
@@ -772,27 +851,31 @@ fn validate_target_layer(
     } else {
         ""
     };
-    let inherited_skill =
-        |name: &str| inherited.is_some_and(|c| c.use_skills.iter().any(|u| u.name == name));
+    let declared = |pool: &[SourceDecl], name: &str| {
+        pool.iter()
+            .any(|d| d.name == name && scope.sees(d.declared_in))
+    };
 
-    let mut repeated = std::collections::BTreeSet::new();
+    let mut repeated = BTreeSet::new();
     for usage in &layer.use_skills {
         let name = &usage.name;
-        if !provider.skills.iter().any(|s| &s.name == name) {
+        if !declared(&provider.skills, name) {
             diags.push(Diagnostic::new(
                 DiagnosticCode::UnknownSourceReference,
                 format!(
                     "{prefix}`consumer.{target}` `use-skills` references `{name}`, which is not declared under `provider.skills`{declared_scope}"
                 ),
             ));
-        } else if let Some(base) = selected_by("skill", name)
+        } else if let Some(base) = claims.selected_by_base(scope, ai, "skill", name)
             && repeated.insert(name)
         {
-            diags.push(repeated_selection(prefix, target, "skill", name, &base));
+            diags.push(repeated_selection(scope, target, "skill", name, base));
         }
     }
     for (name, operations) in &layer.skill_overrides {
-        if !layer.use_skills.iter().any(|usage| &usage.name == name) && !inherited_skill(name) {
+        if !layer.use_skills.iter().any(|usage| &usage.name == name)
+            && claims.selected_by_base(scope, ai, "skill", name).is_none()
+        {
             let operations = operations
                 .iter()
                 .map(Operation::describe)
@@ -802,39 +885,45 @@ fn validate_target_layer(
                 format!("{prefix}consumer.{target}: skill `{name}` SKILL.md ({operations}) is not selected by this consumer")));
             continue;
         }
-        let earlier = inherited.and_then(|c| c.skill_overrides.get(name));
         for operation in operations {
-            if earlier.is_some_and(|ops| ops.iter().any(|previous| previous.key == operation.key)) {
+            if let Some(earlier) = claims.overridden_by(ai, name, &operation.key) {
+                let earlier = if scope.bases.contains(&earlier) {
+                    "a manifest it extends".to_owned()
+                } else {
+                    (scope.describe)(earlier)
+                };
                 diags.push(Diagnostic::new(DiagnosticCode::ManifestShape,
-                    format!("{prefix}consumer.{target}: skill `{name}` SKILL.md {} conflicts with an operation on the same key in a manifest it extends", operation.describe())));
+                    format!("{prefix}consumer.{target}: skill `{name}` SKILL.md {} conflicts with an operation on the same key in {earlier}", operation.describe())));
             }
         }
     }
-    let mut repeated = std::collections::BTreeSet::new();
+    let mut repeated = BTreeSet::new();
     for name in &layer.use_agents {
-        if !provider.agents.iter().any(|s| &s.name == name) {
+        if !declared(&provider.agents, name) {
             diags.push(Diagnostic::new(
                 DiagnosticCode::UnknownSourceReference,
                 format!(
                     "{prefix}`consumer.{target}` `use-agents` references `{name}`, which is not declared under `provider.agents`{declared_scope}"
                 ),
             ));
-        } else if let Some(base) = selected_by("agent", name)
+        } else if let Some(base) = claims.selected_by_base(scope, ai, "agent", name)
             && repeated.insert(name)
         {
-            diags.push(repeated_selection(prefix, target, "agent", name, &base));
+            diags.push(repeated_selection(scope, target, "agent", name, base));
         }
     }
 }
 
-/// A selection repeated across layers: inside one manifest a repeat is a valid no-op (issue #60), but across manifests it would be a second claim on the same target path, so composition rejects it — with or without `when`.
+/// A layer selecting what a base already selects: inside one manifest a repeat is a valid no-op (issue #60), but a derived manifest can see the inherited selection, so composition rejects it — with or without `when`. Manifests that do not inherit from each other cannot, so both may select it (issue #106).
 fn repeated_selection(
-    prefix: &str,
+    scope: &LayerScope,
     target: &str,
     kind: &str,
     name: &str,
-    base: &str,
+    base: LayerId,
 ) -> Diagnostic {
+    let prefix = &scope.prefix;
+    let base = (scope.describe)(base);
     Diagnostic::new(
         DiagnosticCode::ManifestShape,
         format!(
@@ -4405,20 +4494,36 @@ enozunu config-version=1 {
     }
 
     /// Parses `texts` as one `extends` chain ordered from the deepest base to the root, and composes it.
+    ///
+    /// A layer is numbered by its distance from the root, as the loader numbers a chain.
     fn compose_chain(texts: &[&str]) -> Result<Manifest, Vec<Diagnostic>> {
-        let depth = texts.len() - 1;
+        compose_layers(texts, |distance| (distance + 1..texts.len()).collect())
+    }
+
+    /// Composes `texts` as manifests one root manifest extends side by side: layer 0, the last one, extends all others, which do not extend each other.
+    fn compose_side_by_side(texts: &[&str]) -> Result<Manifest, Vec<Diagnostic>> {
+        compose_layers(texts, |layer| match layer {
+            0 => (1..texts.len()).collect(),
+            _ => Vec::new(),
+        })
+    }
+
+    fn compose_layers(
+        texts: &[&str],
+        bases: impl Fn(usize) -> Vec<usize>,
+    ) -> Result<Manifest, Vec<Diagnostic>> {
         let layers = texts
             .iter()
             .enumerate()
             .map(|(i, text)| {
-                let mut id = LayerId::ROOT;
-                for _ in 0..(depth - i) {
-                    id = id.parent();
+                let index = texts.len() - 1 - i;
+                ResolvedLayer {
+                    layer: parse_layer(text, LayerId::new(index)).expect("test layer must parse"),
+                    bases: bases(index).into_iter().map(LayerId::new).collect(),
                 }
-                parse_layer(text, id).expect("test layer must parse")
             })
             .collect();
-        compose(layers, &|id| format!("layer {}", id.depth()))
+        compose(layers, &|id| format!("layer {}", id.index()))
     }
 
     const BASE_PROVIDER: &str = r#"
@@ -4444,10 +4549,7 @@ enozunu config-version=1 {
             r#"enozunu config-version=1 { consumer { claude { use-skills "a"; use-agents "x" } } }"#,
         ])
         .unwrap();
-        assert_eq!(
-            manifest.provider.skills[0].declared_in,
-            LayerId::ROOT.parent()
-        );
+        assert_eq!(manifest.provider.skills[0].declared_in, LayerId::new(1));
         let claude = manifest.consumer.claude.unwrap();
         assert_eq!(claude.use_skills[0].name, "a");
         assert_eq!(claude.use_agents, ["x"]);
@@ -4597,6 +4699,189 @@ enozunu config-version=1 {
                 "in layer 1: `consumer.claude` `use-agents` references `x`, which is not declared under `provider.agents` in this manifest or a manifest it extends",
             ]
         );
+    }
+
+    const EMPTY: &str = "enozunu config-version=1 {}";
+
+    #[test]
+    fn a_manifest_cannot_reference_what_one_listed_beside_it_declares() {
+        let declares = r#"
+enozunu config-version=1 {
+  provider {
+    skills { skill "a" { local { path "skills/a" } } }
+    agents { agent "x" { local { path "agents/x.md" } } }
+  }
+  consumer { claude { use-skills "a" } }
+}
+"#;
+        for (reference, expected) in [
+            (r#"use-skills "a""#, "`use-skills` references `a`"),
+            (r#"use-agents "x""#, "`use-agents` references `x`"),
+            (
+                r#"override-skill "a" { frontmatter "SKILL.md" { set "model" "m" } }"#,
+                "is not selected by this consumer",
+            ),
+        ] {
+            let references =
+                format!("enozunu config-version=1 {{ consumer {{ claude {{ {reference} }} }} }}");
+            let found = messages(compose_side_by_side(&[declares, &references, EMPTY]));
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert!(
+                found[0].starts_with("in layer 1: ") && found[0].contains(expected),
+                "{found:?}"
+            );
+            // The manifest that extends both may use it, unless the selection repeats an inherited one.
+            if !reference.starts_with("use-skills") {
+                compose_side_by_side(&[declares, EMPTY, &references]).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn manifests_side_by_side_declaring_one_name_are_told_to_share_a_base() {
+        let declares = r#"
+enozunu config-version=1 {
+  provider {
+    skills { skill "a" { local { path "skills/a" } } }
+    agents { agent "x" { local { path "agents/x.md" } } }
+  }
+  consumer { claude { use-skills "a"; use-agents "x" } }
+}
+"#;
+        assert_eq!(
+            messages(compose_side_by_side(&[declares, declares, EMPTY])),
+            [
+                "skill source `a` is declared in both layer 2 and layer 1; neither extends the other, so declare it once in a manifest that both extend",
+                "agent source `x` is declared in both layer 2 and layer 1; neither extends the other, so declare it once in a manifest that both extend",
+            ]
+        );
+    }
+
+    /// A shared base, two manifests that extend it without extending each other, and a root that extends both.
+    fn compose_diamond(left: &str, right: &str, root: &str) -> Result<Manifest, Vec<Diagnostic>> {
+        const BASE: &str = r#"
+enozunu config-version=1 {
+  provider {
+    skills { skill "a" { local { path "skills/a" } } }
+    agents { agent "x" { local { path "agents/x.md" } } }
+    instructions { claude { local { path "CLAUDE.base.md" } } }
+  }
+}
+"#;
+        compose_layers(&[BASE, left, right, root], |layer| match layer {
+            0 => vec![1, 2, 3],
+            1 | 2 => vec![3],
+            _ => Vec::new(),
+        })
+    }
+
+    #[test]
+    fn unrelated_manifests_may_make_the_same_selection_and_keep_every_when_in_order() {
+        let select = |when: &str| {
+            format!(
+                r#"enozunu config-version=1 {{ consumer {{ claude {{ use-skills "a" {{ when "{when}" }}; use-agents "x" }} }} }}"#
+            )
+        };
+        let manifest = compose_diamond(&select("left"), &select("right"), EMPTY).unwrap();
+        let claude = manifest.consumer.claude.unwrap();
+        let whens: Vec<_> = claude.use_skills.iter().flat_map(|u| &u.whens).collect();
+        assert_eq!(whens, ["left", "right"]);
+
+        // The root extends both, so its own selection repeats an inherited one even when only the later manifest makes it.
+        let found = messages(compose_diamond(EMPTY, &select("right"), &select("root")));
+        assert_eq!(found.len(), 2, "{found:?}");
+        for message in &found {
+            assert!(
+                message.starts_with("in layer 0: ")
+                    && message.contains("layer 1, a manifest it extends, already selects"),
+                "{found:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unrelated_manifests_may_override_different_keys_of_one_skill_but_not_the_same_key() {
+        let set = |key: &str| {
+            format!(
+                r#"enozunu config-version=1 {{ consumer {{ claude {{ use-skills "a"; override-skill "a" {{ frontmatter "SKILL.md" {{ set "{key}" "v" }} }} }} }} }}"#
+            )
+        };
+        let manifest = compose_diamond(&set("model"), &set("effort"), EMPTY).unwrap();
+        let keys: Vec<_> = manifest.consumer.claude.unwrap().skill_overrides["a"]
+            .iter()
+            .map(|operation| operation.key.clone())
+            .collect();
+        assert_eq!(keys, ["model", "effort"]);
+
+        let found = messages(compose_diamond(&set("model"), &set("model"), EMPTY));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].starts_with("in layer 1: ")
+                && found[0].ends_with("conflicts with an operation on the same key in layer 2"),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn extends_takes_one_or_more_distinct_references() {
+        let parse = |extends: &str| {
+            parse_layer(
+                &format!("enozunu config-version=1 {{ {extends} }}"),
+                LayerId::ROOT,
+            )
+        };
+        let layer = parse(
+            r#"extends {
+              git { url "https://example.com/c"; tag "v1"; path "a.kdl" }
+              git { url "https://example.com/c"; tag "v1"; path "b.kdl" }
+              local { path "a.kdl" }
+            }"#,
+        )
+        .unwrap();
+        let described: Vec<_> = layer
+            .extends
+            .iter()
+            .map(|r| r.source().describe())
+            .collect();
+        assert_eq!(
+            described,
+            [
+                "git `https://example.com/c` tag `v1` path `a.kdl`",
+                "git `https://example.com/c` tag `v1` path `b.kdl`",
+                "local `a.kdl`",
+            ]
+        );
+
+        for (extends, expected) in [
+            (
+                "extends",
+                "must contain at least one source reference block",
+            ),
+            (
+                "extends {}",
+                "must contain at least one source reference block",
+            ),
+            (
+                r#"extends { local { path "a.kdl" }; local { path "b.kdl" }; local { path "a.kdl" } }"#,
+                "`extends` (node #3) repeats local `a.kdl`",
+            ),
+            (
+                r#"extends { local { path "a.kdl" } }; extends { local { path "b.kdl" } }"#,
+                "`extends` is declared 2 times",
+            ),
+            (
+                r#"extends { local { path "a.kdl" }; url "https://example.com" }"#,
+                "`extends` (node #2) declares `url` outside a source reference block",
+            ),
+        ] {
+            let found: Vec<_> = parse(extends)
+                .unwrap_err()
+                .into_iter()
+                .map(|d| d.message)
+                .collect();
+            assert_eq!(found.len(), 1, "{extends}: {found:?}");
+            assert!(found[0].contains(expected), "{extends}: {found:?}");
+        }
     }
 
     /// Which layer of an `extends` chain may reference what another layer declares.

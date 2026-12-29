@@ -220,7 +220,7 @@ An `expect-absent` condition is recorded as `{"type": "absent"}`. Operation valu
 
 When the root manifest uses [`extends`](manifest.md#inheriting-manifests-with-extends), the record also carries the manifest chain:
 
-- a top-level `manifest_chain` array listing every manifest of the chain, from the deepest base to the root manifest
+- a top-level `manifest_chain` array listing every manifest of the chain once, in [composition order](manifest.md#extending-several-manifests)
 - a `declared_in` object next to every `source` object, naming the manifest whose provider declaration introduced the source
 
 Each manifest is recorded in the same typed shape as a `source` object: `local` with `path` (as given) and `resolved_path`, `git` with `url`, `selector`, `path`, and `resolved_revision`, or `gist` with `id`, `revision`, and `file`. `declared_in` records where a declaration came from and never replaces `source`; a local source declared inside a Git or Gist manifest is traceable through both its `declared_in` remote manifest and its `source.resolved_path`. Instruction entries keep `kind: "instruction"` and the target node name as `source_name`. A run without `extends` records neither field.

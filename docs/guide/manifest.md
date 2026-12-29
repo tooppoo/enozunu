@@ -571,7 +571,7 @@ The referencing target keeps its own identity. Its target AI, target path, and p
 
 ## Inheriting Manifests with `extends`
 
-A manifest may inherit another Enozunu manifest and add project-specific declarations on top of it. This lets several projects share one set of Skills, agents, instruction sources, and consumer selections without copying them into every `enozunu.kdl`.
+A manifest may inherit one or more other Enozunu manifests and add project-specific declarations on top of them. This lets several projects share one set of Skills, agents, instruction sources, and consumer selections without copying them into every `enozunu.kdl`.
 
 ```kdl
 enozunu config-version=1 {
@@ -591,7 +591,7 @@ enozunu config-version=1 {
 }
 ```
 
-`extends` takes no argument or property and contains exactly one source reference block. It accepts the same `git`, `local`, and `gist` contracts as file-shaped provider sources (agents and instructions), parsed and resolved by the same code; there is no manifest-specific field such as `integrity`.
+`extends` takes no argument or property and contains one or more source reference blocks. Each accepts the same `git`, `local`, and `gist` contracts as file-shaped provider sources (agents and instructions), parsed and resolved by the same code; there is no manifest-specific field such as `integrity`.
 
 ```text
 git   { url + exactly one of (branch, tag, revision) + path }
@@ -617,9 +617,23 @@ extends {
 }
 ```
 
-### Chains
+### Extending Several Manifests
 
-The inherited manifest may itself declare `extends`, forming a chain. Each manifest extends at most one manifest (there is no multiple inheritance), a cycle is rejected, and a chain may have at most 32 `extends` edges from the root manifest.
+List every manifest to inherit in one `extends`, mixing `git`, `local`, and `gist` as needed:
+
+```kdl
+extends {
+  git { url "https://github.com/example/config"; tag "v1"; path "rust.kdl" }
+  local { path "../shared/reportage.kdl" }
+}
+```
+
+An inherited manifest may itself declare `extends`. This guide calls all manifests reached this way, with the root manifest, the chain. They compose in the order they are listed, each directly after the manifests it extends, and the root manifest last. If `rust.kdl` above extends `lang.kdl`, the order is `lang.kdl`, `rust.kdl`, `reportage.kdl`, then the root manifest. The order decides where output appears; it gives no manifest priority over another.
+
+- A manifest reached more than once is composed once, at its first position. Two manifests can therefore share a base, and a base can be listed next to a manifest that extends it.
+- The same file at two revisions is an error, unless one of the two manifests extends the other. The message shows both paths; make them use the same revision. For `git`, the same file means equal `url` and path; for `gist`, equal `id` and file.
+- A cycle is an error, and so is listing the same reference twice in one `extends`.
+- A run reads at most 33 manifests, including the root manifest.
 
 Every manifest in the chain needs the root node and a supported `config-version`, and is validated on its own for shape and in-manifest duplicates. An inherited manifest may be a fragment: it can declare only `provider`, only `consumer`, or neither as long as it declares `extends`. The composed effective manifest must declare `consumer` somewhere in the chain.
 
@@ -627,17 +641,17 @@ Every manifest in the chain needs the root node and a supported `config-version`
 
 ### Additive Composition
 
-The chain is composed from the deepest base to the root manifest. Composition is additive:
+Composition is additive:
 
-- Skill and agent declarations from every manifest are combined. Declaring `provider.skills.<name>` or `provider.agents.<name>` twice in the chain is an error, even if both declarations are identical; the error names both declaring manifests.
+- Skill and agent declarations from every manifest are combined. Declaring `provider.skills.<name>` or `provider.agents.<name>` twice in the chain is an error, even if both declarations are identical; the error names both declaring manifests. If two manifests that do not extend each other need the same Skill or agent, declare it in a base that both extend.
 - `provider.instructions.<target>` source lists are concatenated in chain order, base first; see [Adding to Inherited Instructions](#adding-to-inherited-instructions).
 - Each target's `use-skills` and `use-agents` declarations are concatenated in chain order, base first. Every `when` is kept in order and reaches the generated root instructions; nothing is merged or dropped.
-- Selecting the same Skill or agent for the same target in two manifests of the chain is an error, whether or not either selection carries `when`. Inside one manifest, a repeated selection stays valid, per [Selection Node Aggregation](#selection-node-aggregation).
-- Skill frontmatter overrides combine per target and Skill; an override on a key that an inherited manifest already overrides is an error.
+- A manifest cannot select a Skill or agent that a manifest it extends already selects for the same target, whether or not either selection carries `when`. Manifests that do not extend each other may select the same one: every `when` is kept, and the artifact is placed once. Inside one manifest, a repeated selection stays valid, per [Selection Node Aggregation](#selection-node-aggregation).
+- Skill frontmatter overrides combine per target and Skill; an override on a key that another manifest of the chain already overrides is an error.
 
 Inherited declarations and selections cannot be removed, excluded, or replaced.
 
-References point only toward the base. Each manifest's consumer may select only Skills and agents declared in the same manifest or in the manifests it extends. A base can therefore never depend on a Skill or agent added by a manifest that extends it; this is checked per manifest, not only on the final composition.
+References point only toward the base. Each manifest's consumer may select only Skills and agents declared in the same manifest or in the manifests it extends. A manifest can therefore never depend on a Skill or agent added by a manifest that extends it, or by one merely listed beside it; this is checked per manifest, not only on the final composition.
 
 A `when` rule names no source, so it is checked on the effective manifest instead: its target needs an instruction source declared anywhere in the chain. A shared manifest can thus declare `when` rules and leave the instructions to the project.
 
@@ -693,7 +707,7 @@ The lock file next to the root manifest is the only lock for the whole chain; a 
 
 `enozunu validate` resolves the chain too, reading — but never writing — the lock file. Manifest editing commands (`add-skill`, `use-skill`) resolve the chain the same way and edit only the root manifest; see [the manifest editing guide](manifest-editing.md#manifests-that-use-extends).
 
-The inheritance boundaries are recorded in [the manifest inheritance ADR](../design/adr/20261219T060100Z_manifest-inheritance-with-extends.md).
+The inheritance boundaries are recorded in [the manifest inheritance ADR](../design/adr/20261219T060100Z_manifest-inheritance-with-extends.md) and [the ADR on extending several manifests](../design/adr/20261229T115216Z_extend-several-manifests.md).
 
 ## Unsupported
 
@@ -714,7 +728,6 @@ template syntax or variable expansion in instruction base documents
 arbitrary manifest path references for cross-target reuse
 reusing a whole consumer target as one unit
 identity-based deduplication, override, or deep merge of reused declarations
-multiple direct bases for one manifest (multiple inheritance)
 overriding or removing inherited declarations or selections, or choosing a merge strategy
 manifest-specific source fields such as integrity
 manifest registries, discovery, version ranges, or latest selectors for extends
@@ -776,15 +789,16 @@ v0.0.x should reject:
 - self-referential `use-same-*`, and `use-same-*` reference cycles between targets
 - `use-same-skills` / `use-same-agents` references to an undeclared `consumer` target
 - `use-same-instruction` references to an undeclared instruction declaration
-- more than one `extends`, an `extends` with an argument or property, and an `extends` without exactly one source reference block
+- more than one `extends`, an `extends` with an argument or property, an `extends` without any source reference block, and the same reference repeated inside one `extends`
 - `extends` manifests that are missing, directories, symlinks, or not valid UTF-8
-- `extends` cycles and chains of more than 32 edges
+- `extends` cycles, and runs that read more than 33 manifests
+- one `git` or `gist` manifest file at two revisions, when neither manifest extends the other
 - a Skill or agent source declared in more than one manifest of a chain
 - properties on instruction targets, and the removed `override` property on any node
 - more than one `provider` block when any of them declares instructions
-- a Skill or agent selected for one target in more than one manifest of a chain
-- a manifest whose consumer selects a Skill or agent declared only in a manifest that extends it
-- a Skill override on a key an inherited manifest already overrides
+- a Skill or agent selected for a target for which a manifest it extends already selects it
+- a manifest whose consumer selects a Skill or agent that neither it nor a manifest it extends declares
+- a Skill override on a key another manifest of the chain already overrides
 - an effective manifest without a `consumer` block
 - `local` paths in a Git or Gist manifest that escape that source's content root
 - materialization targets overlapping a manifest of the `extends` chain

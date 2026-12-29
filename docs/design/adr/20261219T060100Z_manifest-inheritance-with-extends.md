@@ -4,6 +4,7 @@
 - Created: 2026-12-19T06:01:00Z
 - Amended by: [Compose Root Instructions from an Ordered Source List](20261229T031947Z_ordered-instruction-sources.md), which turns an instruction source into an ordered list, makes a plain redeclaration append to it, and changes its provenance shape
 - Amended by: [Split Manifests Instead of Overriding Inherited Instructions](20261229T083439Z_split-manifests-instead-of-instruction-override.md), which removes the instruction override and checks `when` on the effective manifest
+- Amended by: [Extend Several Manifests](20261229T115216Z_extend-several-manifests.md), which replaces single inheritance, its 32-edge limit, and the rule for selections repeated by unrelated manifests
 
 ## Context
 

@@ -649,12 +649,12 @@ fn resolve_git_sources(
     session: &mut Session,
 ) -> Result<(), Vec<Diagnostic>> {
     let mut diags = Vec::new();
-    for source in planned.iter().flat_map(|entry| &entry.sources) {
+    for (entry, source) in planned_sources(planned) {
         let SourceReference::Git { url, selector, .. } = &source.reference else {
             continue;
         };
         if let Err(d) = session.resolve_git(url, selector) {
-            diags.push(d);
+            diags.push(located(d, entry, source));
         }
     }
     if diags.is_empty() { Ok(()) } else { Err(diags) }
@@ -678,15 +678,35 @@ fn resolve_gist_sources(
     session: &mut Session,
 ) -> Result<(), Vec<Diagnostic>> {
     let mut diags = Vec::new();
-    for source in planned.iter().flat_map(|entry| &entry.sources) {
+    for (entry, source) in planned_sources(planned) {
         let SourceReference::Gist { id, revision, .. } = &source.reference else {
             continue;
         };
         if let Err(d) = session.resolve_gist(id, revision) {
-            diags.push(d);
+            diags.push(located(d, entry, source));
         }
     }
     if diags.is_empty() { Ok(()) } else { Err(diags) }
+}
+
+fn planned_sources(
+    planned: &[PlannedMaterialization],
+) -> impl Iterator<Item = (&PlannedMaterialization, &PlannedSource)> {
+    planned
+        .iter()
+        .flat_map(|entry| entry.sources.iter().map(move |source| (entry, source)))
+}
+
+/// Names the failing source when its artifact has several, because a transport failure alone names only the repository or the Gist.
+fn located(
+    mut diagnostic: Diagnostic,
+    entry: &PlannedMaterialization,
+    source: &PlannedSource,
+) -> Diagnostic {
+    if entry.sources.len() > 1 {
+        diagnostic.message = format!("{}: {}", source.label, diagnostic.message);
+    }
+    diagnostic
 }
 
 #[cfg(test)]

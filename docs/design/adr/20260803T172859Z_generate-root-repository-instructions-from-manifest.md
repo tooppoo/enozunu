@@ -2,6 +2,7 @@
 
 - Status: Accepted
 - Created: 2026-08-03T17:28:59Z
+- Amended by: [Compose Root Instructions from an Ordered Source List](20261229T031947Z_ordered-instruction-sources.md), which lets one target declare several base documents
 
 ## Context
 

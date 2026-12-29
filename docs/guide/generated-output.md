@@ -148,11 +148,26 @@ Each entry includes information such as:
 
 - source name
 - artifact kind
-- a typed `source` object
+- a typed `source` object, or an ordered `sources` array for an instruction
 - target AI
 - target path
 
 Source-specific fields live under the typed `source` object rather than as top-level fields, so entries stay structurally consistent across source kinds.
+
+An instruction entry has no top-level `source`. It records a `sources` array, one element per base document in output order and an array even for a single document, whose elements hold the same typed `source` object:
+
+```json
+{
+  "source_name": "claude",
+  "kind": "instruction",
+  "sources": [
+    { "source": { "type": "local", "path": "base.md", "resolved_path": "/work/project/base.md" } },
+    { "source": { "type": "local", "path": "project.md", "resolved_path": "/work/project/project.md" } }
+  ],
+  "target_ai": "claude",
+  "target_path": "CLAUDE.md"
+}
+```
 
 The artifact kind is `skill`, `agent`, or `instruction`; an instruction entry's source name is the `provider.instructions` target node name (`claude` / `codex`). The `target AI` is `claude` or `codex`. When one source is materialized to both targets in a run, provenance records one entry per target: the `source` object is identical, and the `target AI` and `target path` differ. The `source` object shape does not depend on the target AI.
 
@@ -206,15 +221,15 @@ An `expect-absent` condition is recorded as `{"type": "absent"}`. Operation valu
 When the root manifest uses [`extends`](manifest.md#inheriting-manifests-with-extends), the record also carries the manifest chain:
 
 - a top-level `manifest_chain` array listing every manifest of the chain, from the deepest base to the root manifest
-- a `declared_in` object on every entry, naming the manifest whose provider declaration introduced the source
+- a `declared_in` object next to every `source` object, naming the manifest whose provider declaration introduced the source
 
 Each manifest is recorded in the same typed shape as a `source` object: `local` with `path` (as given) and `resolved_path`, `git` with `url`, `selector`, `path`, and `resolved_revision`, or `gist` with `id`, `revision`, and `file`. `declared_in` records where a declaration came from and never replaces `source`; a local source declared inside a Git or Gist manifest is traceable through both its `declared_in` remote manifest and its `source.resolved_path`. Instruction entries keep `kind: "instruction"` and the target node name as `source_name`. A run without `extends` records neither field.
 
-For an instruction source explicitly replaced by `override=#true`, the entry's `source` and `declared_in` identify the effective source and manifest. The additional `instruction_override_history` array lists each replacement in base-first order, with `replaced` and `replacement` objects identifying the two declaring manifests in the same typed shape as `manifest_chain`. Entries without replacements omit this array. Replaced sources do not need to be fetched to record the history, and only effective selected sources contribute new lock entries.
+For instruction sources explicitly replaced by `override=#true`, the entry's `sources` identify the effective sources and their manifests. The additional `instruction_override_history` array lists each replacement in base-first order: `replaced` is an array of the manifests whose sources were replaced, and `replacement` is the manifest that replaced them, all in the same typed shape as `manifest_chain`. Entries without replacements omit this array. Replaced sources do not need to be fetched to record the history, and only effective selected sources contribute new lock entries.
 
 ```json
 {
-  "version": 1,
+  "version": 2,
   "manifest_chain": [
     {
       "type": "git",
@@ -229,6 +244,6 @@ For an instruction source explicitly replaced by `override=#true`, the entry's `
 }
 ```
 
-`provenance.json` is not a lockfile, and it is never used as a resolution input. The resolution input is `enozunu.lock.json`; provenance stays the write-only record of what the last run materialized. Because the record is inspection-only output rather than a read-back contract, its shape may change without a version bump; the rationale is recorded in [the Git exact revision selector ADR](../design/adr/20260712T155345Z_git-exact-revision-selector.md#compatibility).
+`provenance.json` is not a lockfile, and it is never used as a resolution input. The resolution input is `enozunu.lock.json`; provenance stays the write-only record of what the last run materialized. Because the record is inspection-only output rather than a read-back contract, its shape may change without a version bump. Version `2` moved the source of an instruction entry from `source` to `sources` and made `replaced` an array; run `enozunu summon` to rewrite an older record. The rationale for this policy is recorded in [the Git exact revision selector ADR](../design/adr/20260712T155345Z_git-exact-revision-selector.md#compatibility).
 
 Branch and tag selectors are mutable refs, but a locked source materializes its recorded commit until `summon --update`; a moved ref becomes visible as a lock diff rather than a silent output change. Revision-selected Git sources and pinned Gist sources materialize the same commit on every run without a lock entry. The provenance record exists to make the previous result inspectable.

@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "release": "0.10.0",
+  "records": [
+    {
+      "id": "append-inherited-instructions",
+      "decision": "included",
+      "sha256": "a307ed250d5eb990fad3962df949ee1c9b747d44d5127b1cbc038e4318b8c1f7",
+      "consumed": true
+    },
+    {
+      "id": "multiple-extends",
+      "decision": "included",
+      "sha256": "0ef299a1fc1ef881b03ac7ac98c5addd42a4a8b831bef2b4bc79e5ea832b3457",
+      "consumed": true
+    },
+    {
+      "id": "ordered-instruction-sources",
+      "decision": "included",
+      "sha256": "8202e5e0ac2fed471f2ede8ae6780c66d28b1c079cdff1d902dc91855e50257f",
+      "consumed": true
+    },
+    {
+      "id": "remove-instruction-override",
+      "decision": "included",
+      "sha256": "9762feba996ee0746936f414b2523bae067e1c047ee4c11bb9e222dc70f565d3",
+      "consumed": true
+    }
+  ],
+  "noteSHA256": "b7366068f6b1b6768dc5a5e7268c70eb9e05f4420f76d9c55719b8e30fd6a13c",
+  "retention": "consume"
+}
